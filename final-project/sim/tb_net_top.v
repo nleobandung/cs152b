@@ -3,8 +3,11 @@
 // Full-stack test of net_top through the real UART pins:
 //   testbench "PC" --RsRx--> uart -> slip_rx -> buffers -> processor -> slip_tx -> uart --RsTx--> testbench
 //
-// Default: processor = ip_icmp, vectors build/ping_*  (the ping milestone)
-// -DECHO_MODE: processor = pkt_echo, vectors build/echo_*  (SLIP edge cases)
+// Pick a processor and vector set with a define:
+//   -DECHO_MODE   pkt_echo (PROC 0), build/echo_*  SLIP edge cases
+//   -DPING_ONLY   ip_icmp  (PROC 1), build/ping_*  the ping milestone
+//   (default)     ip_tcp   (PROC 2), build/ping_*  ping still works with TCP added
+//   -DTCP_SET     ip_tcp   (PROC 2), build/tcp_*   TCP echo server conversation
 //
 // Stimulus comes from tools/gen_net_vectors.py.
 // Runs at 3.125 Mbaud (32 clocks per bit) instead of 115200 to keep the
@@ -14,12 +17,28 @@ module tb_net_top;
     localparam integer BAUD   = 3_125_000;
     localparam real    BIT_NS = 1.0e9 / BAUD;      // 320 ns
 `ifdef ECHO_MODE
-    localparam ECHO = 1;
+    localparam PROC = 0;
     localparam [8*16-1:0] F_IN = "echo_in.hex", F_EXP = "echo_exp.hex", F_META = "echo_meta.txt";
-`else
-    localparam ECHO = 0;
+    localparam [8*8-1:0]  NAME = "echo";
+`elsif PING_ONLY
+    localparam PROC = 1;
     localparam [8*16-1:0] F_IN = "ping_in.hex", F_EXP = "ping_exp.hex", F_META = "ping_meta.txt";
+    localparam [8*8-1:0]  NAME = "ping";
+`elsif TCP_SET
+    localparam PROC = 2;
+    localparam [8*16-1:0] F_IN = "tcp_in.hex", F_EXP = "tcp_exp.hex", F_META = "tcp_meta.txt";
+    localparam [8*8-1:0]  NAME = "tcp";
+`else
+    localparam PROC = 2;
+    localparam [8*16-1:0] F_IN = "ping_in.hex", F_EXP = "ping_exp.hex", F_META = "ping_meta.txt";
+    localparam [8*8-1:0]  NAME = "ping+tcp";
 `endif
+
+    // TCP timer scaled down for simulation: 100 us ticks, 15 ms first timeout.
+    // Must match the "101" wait below and tools/gen_net_vectors.py.
+    localparam integer TICK_CLKS = 10_000;
+    localparam integer RTO_TICKS = 150;
+    localparam real    RTO_NS    = 1.0e9 * TICK_CLKS * RTO_TICKS / CLK_HZ;
 
     reg  clk = 0, btnU = 0, RsRx = 1;
     wire RsTx;
@@ -27,7 +46,9 @@ module tb_net_top;
 
     always #5 clk = ~clk;
 
-    net_top #(.CLK_HZ(CLK_HZ), .BAUD(BAUD), .ECHO_MODE(ECHO)) dut(
+    net_top #(.CLK_HZ(CLK_HZ), .BAUD(BAUD), .PROC(PROC),
+              .TCP_TICK_CLKS(TICK_CLKS), .TCP_RTO_TICKS(RTO_TICKS),
+              .TCP_FIXED_ISS(1), .TCP_ISS(32'hFFFF_FF00)) dut(
         .clk(clk), .btnU(btnU), .RsRx(RsRx), .RsTx(RsTx), .led(led)
     );
 
@@ -70,7 +91,7 @@ module tb_net_top;
     // ---------------- Expected output ----------------
     reg [7:0] exp [0:65535];
     integer   nexp = 0;
-    integer   n_rx, n_tx, n_slip_bad, n_ip_drop;
+    integer   n_rx, n_tx, n_slip_bad, n_ip_drop, n_tcp_state;
 
     task load_expected;
         integer fd, r;
@@ -84,7 +105,7 @@ module tb_net_top;
             end
             $fclose(fd);
             fd = $fopen(F_META, "r");
-            r = $fscanf(fd, "%d %d %d %d", n_rx, n_tx, n_slip_bad, n_ip_drop);
+            r = $fscanf(fd, "%d %d %d %d %d", n_rx, n_tx, n_slip_bad, n_ip_drop, n_tcp_state);
             $fclose(fd);
         end
     endtask
@@ -116,6 +137,10 @@ module tb_net_top;
             r = $fscanf(fd, "%h\n", tok);
             if (r == 1) begin
                 if (tok == 9'h100) wait_quiet;
+                else if (tok == 9'h101) begin       // past the first timeout, not the second
+                    #(RTO_NS * 1.6);
+                    wait_quiet;
+                end
                 else begin pc_send(tok[7:0]); nin = nin + 1; end
             end
         end
@@ -136,13 +161,15 @@ module tb_net_top;
         check(dut.rx_pkts == n_rx, "frames received");
         check(dut.tx_pkts == n_tx, "packets sent");
         check(dut.drops_bad == n_slip_bad, "malformed SLIP frames dropped");
-        check(dut.ip_drops == n_ip_drop, "packets dropped by IPv4/ICMP checks");
+        check(dut.ip_drops == n_ip_drop, "packets dropped by IPv4/ICMP/TCP checks");
         check(dut.drops_no_buf == 0, "no drops for lack of buffer space");
         check(led[15:14] == 2'b00 && bad_stop == 0, "no UART framing errors / overflows");
+        if (n_tcp_state >= 0)
+            check(dut.tcp_state == n_tcp_state, "TCP connection state at the end");
 
         $display("  %0d bytes in, %0d bytes out; %0d frames in, %0d packets out, %0d SLIP drops, %0d IP drops",
                  nin, ngot, dut.rx_pkts, dut.tx_pkts, dut.drops_bad, dut.ip_drops);
-        $display("tb_net_top (%0s): %0d/%0d tests passed", ECHO ? "echo" : "ping", tests - errors, tests);
+        $display("tb_net_top (%0s): %0d/%0d tests passed", NAME, tests - errors, tests);
         $finish;
     end
 endmodule

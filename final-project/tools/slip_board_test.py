@@ -9,7 +9,7 @@
 
     pip install pyserial
     python3 tools/slip_board_test.py                     # auto-detects the port
-    python3 tools/slip_board_test.py /dev/tty.usbserial-XXXXB --count 500
+    python3 tools/slip_board_test.py /dev/cu.usbserial-XXXXXXXX1 --count 500
 """
 import argparse
 import os

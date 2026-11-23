@@ -10,10 +10,10 @@ IV    := iverilog -g2012 -Wall -Wno-timescale
 
 UART_SRCS := $(RTL)/clk_div.v $(RTL)/uart_rx.v $(RTL)/uart_tx.v $(RTL)/fifo.v $(RTL)/uart.v
 NET_SRCS  := $(RTL)/pkt_buf.v $(RTL)/slip_rx.v $(RTL)/slip_tx.v $(RTL)/pkt_echo.v \
-             $(RTL)/ip_icmp.v $(RTL)/net_top.v
+             $(RTL)/ip_icmp.v $(RTL)/ip_tcp.v $(RTL)/net_top.v
 
-.PHONY: all rx loopback slip echo ping vectors clean
-all: rx loopback slip echo ping
+.PHONY: all rx loopback slip echo ping ping_tcp tcp vectors clean
+all: rx loopback slip echo ping ping_tcp tcp
 
 rx: | $(BUILD)
 	$(IV) -o $(BUILD)/tb_uart_rx.vvp tb_uart_rx.v $(RTL)/uart_rx.v $(RTL)/clk_div.v
@@ -34,8 +34,18 @@ echo: vectors
 
 # Full stack, ip_icmp processor: the ping milestone
 ping: vectors
-	$(IV) -o $(BUILD)/tb_net_ping.vvp tb_net_top.v $(UART_SRCS) $(NET_SRCS)
+	$(IV) -DPING_ONLY -o $(BUILD)/tb_net_ping.vvp tb_net_top.v $(UART_SRCS) $(NET_SRCS)
 	cd $(BUILD) && vvp -n tb_net_ping.vvp
+
+# Full stack, ip_tcp processor: same ping vectors (nothing broke) ...
+ping_tcp: vectors
+	$(IV) -o $(BUILD)/tb_net_ping_tcp.vvp tb_net_top.v $(UART_SRCS) $(NET_SRCS)
+	cd $(BUILD) && vvp -n tb_net_ping_tcp.vvp
+
+# ... and the TCP echo server conversation
+tcp: vectors
+	$(IV) -DTCP_SET -o $(BUILD)/tb_net_tcp.vvp tb_net_top.v $(UART_SRCS) $(NET_SRCS)
+	cd $(BUILD) && vvp -n tb_net_tcp.vvp
 
 vectors: | $(BUILD)
 	python3 $(TOOLS)/gen_net_vectors.py $(BUILD)

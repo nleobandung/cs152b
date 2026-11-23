@@ -7,10 +7,10 @@ looks (one packet, then a pause).
 
     pip install pyserial
     python3 tools/uart_stress.py                      # auto-detects the port
-    python3 tools/uart_stress.py /dev/tty.usbserial-XXXXB --bytes 100000
+    python3 tools/uart_stress.py /dev/cu.usbserial-XXXXXXXX1 --bytes 100000
 
-On macOS the Basys3 shows two ports; the UART is the one ending in "B"
-(the "A" channel is JTAG). On Linux it is usually /dev/ttyUSB1.
+On macOS the Basys3 shows two ports; the UART is the one ending in "1"
+(the "0" channel is JTAG). On Linux it is usually /dev/ttyUSB1.
 """
 import argparse
 import glob
@@ -22,10 +22,12 @@ import serial
 
 
 def find_port():
-    candidates = sorted(glob.glob("/dev/tty.usbserial-*B")) or sorted(glob.glob("/dev/ttyUSB1"))
-    if not candidates:
-        sys.exit("No Basys3 UART found; pass the port explicitly.")
-    return candidates[0]
+    # The UART is the FTDI's second channel: name ends in "1" (or "B" on older macOS)
+    for pat in ("/dev/cu.usbserial-*1", "/dev/cu.usbserial-*B", "/dev/ttyUSB1"):
+        candidates = sorted(glob.glob(pat))
+        if candidates:
+            return candidates[0]
+    sys.exit("No Basys3 UART found; pass the port explicitly.")
 
 
 def main():

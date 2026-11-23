@@ -4,14 +4,17 @@
 //
 //   RsRx -> uart -> slip_rx -> [RX pkt_buf] -> processor -> [TX pkt_buf] -> slip_tx -> uart -> RsTx
 //
-// The processor is ip_icmp (answers pings to MY_IP). With ECHO_MODE = 1 it is
-// pkt_echo instead, which sends every packet back unchanged: useful for
-// testing the UART + SLIP path on the board before involving Linux.
+// The processor is chosen with PROC:
+//   2  ip_tcp    (default) ping + TCP echo server on port 7
+//   1  ip_icmp   ping only (smaller; the fallback if TCP misbehaves)
+//   0  pkt_echo  sends every packet back unchanged: tests UART + SLIP alone
 //
 //   btnU      -> reset (also automatic at power-up)
 //   led[7:0]  <- packets received (low 8 bits)
 //   led[8]    <- toggles on each packet sent
-//   led[11]   <- sticky: packet dropped by IPv4/ICMP checks
+//   led[9]    <- TCP connection established (data can flow)
+//   led[10]   <- TCP connection open (any state but LISTEN)
+//   led[11]   <- sticky: packet dropped by IPv4/ICMP/TCP checks
 //   led[12]   <- sticky: packet dropped, no free RX buffer slot
 //   led[13]   <- sticky: packet dropped, bad SLIP escape or too long
 //   led[14]   <- sticky: UART framing error
@@ -22,7 +25,12 @@ module net_top #(
     parameter ADDR_W  = 11,             // 2 KB per packet slot
     parameter MAX_LEN = 1500,           // match: ip link set sl0 mtu 1500
     parameter [31:0] MY_IP = 32'h0A00_0002,   // 10.0.0.2
-    parameter ECHO_MODE = 0
+    parameter PROC    = 2,              // 0 echo, 1 ping only, 2 ping + TCP
+    // TCP timing; the testbench shortens these
+    parameter TCP_TICK_CLKS = 100_000,  // 1 ms
+    parameter TCP_RTO_TICKS = 1000,     // 1 s first retransmission timeout
+    parameter TCP_FIXED_ISS = 0,        // 1: predictable sequence numbers (simulation)
+    parameter [31:0] TCP_ISS = 32'h0
 )(
     input  wire        clk,
     input  wire        btnU,
@@ -87,9 +95,11 @@ module net_top #(
     wire              txb_wr_ready, txb_wr_en, txb_commit;
     wire [ADDR_W-1:0] txb_wr_addr, txb_wr_len;
     wire [7:0]        txb_wr_data;
-    wire              ip_drop_bad, ip_drop_not_me, ip_drop_proto, ip_drop_icmp;
+    wire              ip_drop_bad, ip_drop_not_me, ip_drop_proto, ip_drop_icmp, ip_drop_tcp;
+    wire              tcp_retx, tcp_rst_sent;
+    wire [2:0]        tcp_state;
 
-    generate if (ECHO_MODE) begin : g_echo
+    generate if (PROC == 0) begin : g_echo
         pkt_echo #(.ADDR_W(ADDR_W)) u_proc(
             .clk(clk), .rst(rst),
             .rx_valid(rxb_rd_valid), .rx_len(rxb_rd_len), .rx_addr(rxb_rd_addr),
@@ -97,8 +107,9 @@ module net_top #(
             .tx_wr_ready(txb_wr_ready), .tx_wr_en(txb_wr_en), .tx_wr_addr(txb_wr_addr),
             .tx_wr_data(txb_wr_data), .tx_commit(txb_commit), .tx_len(txb_wr_len)
         );
-        assign {ip_drop_bad, ip_drop_not_me, ip_drop_proto, ip_drop_icmp} = 4'b0;
-    end else begin : g_ip
+        assign {ip_drop_bad, ip_drop_not_me, ip_drop_proto, ip_drop_icmp, ip_drop_tcp} = 5'b0;
+        assign {tcp_retx, tcp_rst_sent, tcp_state} = 5'b0;
+    end else if (PROC == 1) begin : g_ip
         wire replied;
         ip_icmp #(.ADDR_W(ADDR_W), .MY_IP(MY_IP)) u_proc(
             .clk(clk), .rst(rst),
@@ -108,6 +119,23 @@ module net_top #(
             .tx_wr_data(txb_wr_data), .tx_commit(txb_commit), .tx_len(txb_wr_len),
             .replied(replied), .drop_bad_ip(ip_drop_bad), .drop_not_me(ip_drop_not_me),
             .drop_proto(ip_drop_proto), .drop_icmp(ip_drop_icmp)
+        );
+        assign ip_drop_tcp = 1'b0;
+        assign {tcp_retx, tcp_rst_sent, tcp_state} = 5'b0;
+    end else begin : g_tcp
+        wire replied, tcp_sent;
+        ip_tcp #(.ADDR_W(ADDR_W), .MY_IP(MY_IP),
+                 .TICK_CLKS(TCP_TICK_CLKS), .RTO_TICKS(TCP_RTO_TICKS),
+                 .FIXED_ISS(TCP_FIXED_ISS), .ISS_VALUE(TCP_ISS)) u_proc(
+            .clk(clk), .rst(rst),
+            .rx_valid(rxb_rd_valid), .rx_len(rxb_rd_len), .rx_addr(rxb_rd_addr),
+            .rx_data(rxb_rd_data), .rx_release(rxb_release),
+            .tx_wr_ready(txb_wr_ready), .tx_wr_en(txb_wr_en), .tx_wr_addr(txb_wr_addr),
+            .tx_wr_data(txb_wr_data), .tx_commit(txb_commit), .tx_len(txb_wr_len),
+            .replied(replied), .drop_bad_ip(ip_drop_bad), .drop_not_me(ip_drop_not_me),
+            .drop_proto(ip_drop_proto), .drop_icmp(ip_drop_icmp), .drop_tcp(ip_drop_tcp),
+            .tcp_sent(tcp_sent), .tcp_retx(tcp_retx), .tcp_rst_sent(tcp_rst_sent),
+            .tcp_state(tcp_state)
         );
     end endgenerate
 
@@ -134,20 +162,24 @@ module net_top #(
     );
 
     // ---------------- Status ----------------
-    // Counters (rx_pkts, ip_drops etc. will feed the seven-segment display)
+    // Counters (rx_pkts, ip_drops, tcp_retx_cnt etc. will feed the seven-segment display)
     reg [15:0] rx_pkts = 0, tx_pkts = 0;
     reg [15:0] drops_no_buf = 0, drops_bad = 0, ip_drops = 0;
+    reg [15:0] tcp_retx_cnt = 0, tcp_rst_cnt = 0;
     reg        tx_toggle = 0, saw_no_buf = 0, saw_bad = 0, saw_frame_err = 0, saw_overflow = 0;
     reg        saw_ip_drop = 0;
 
-    wire ip_drop = ip_drop_bad || ip_drop_not_me || ip_drop_proto || ip_drop_icmp;
+    wire ip_drop = ip_drop_bad || ip_drop_not_me || ip_drop_proto || ip_drop_icmp || ip_drop_tcp;
 
     always @(posedge clk) begin
         if (rst) begin
             rx_pkts <= 0;  tx_pkts <= 0;  drops_no_buf <= 0;  drops_bad <= 0;  ip_drops <= 0;
+            tcp_retx_cnt <= 0;  tcp_rst_cnt <= 0;
             tx_toggle <= 0;  saw_no_buf <= 0;  saw_bad <= 0;  saw_ip_drop <= 0;
             saw_frame_err <= 0;  saw_overflow <= 0;
         end else begin
+            if (tcp_retx)     tcp_retx_cnt <= tcp_retx_cnt + 1'b1;
+            if (tcp_rst_sent) tcp_rst_cnt  <= tcp_rst_cnt + 1'b1;
             if (ip_drop) begin ip_drops <= ip_drops + 1'b1; saw_ip_drop <= 1'b1; end
             if (slip_rx_pkt) rx_pkts <= rx_pkts + 1'b1;
             if (slip_tx_pkt) begin tx_pkts <= tx_pkts + 1'b1; tx_toggle <= ~tx_toggle; end
@@ -158,5 +190,6 @@ module net_top #(
         end
     end
 
-    assign led = {saw_overflow, saw_frame_err, saw_bad, saw_no_buf, saw_ip_drop, 2'b0, tx_toggle, rx_pkts[7:0]};
+    assign led = {saw_overflow, saw_frame_err, saw_bad, saw_no_buf, saw_ip_drop,
+                  tcp_state != 3'd0, tcp_state == 3'd2, tx_toggle, rx_pkts[7:0]};
 endmodule

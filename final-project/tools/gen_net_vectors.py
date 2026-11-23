@@ -1,40 +1,60 @@
 #!/usr/bin/env python3
 """Generate stimulus for sim/tb_net_top.v.
 
-Two vector sets, written into OUT_DIR:
-  echo_*   for net_top with ECHO_MODE = 1 (pkt_echo): SLIP framing edge cases;
+Three vector sets, written into OUT_DIR:
+  echo_*   for net_top with PROC = 0 (pkt_echo): SLIP framing edge cases;
            every valid frame comes back unchanged.
-  ping_*   for net_top with ip_icmp: valid pings get ping_reply(request),
-           everything else is dropped.
+  ping_*   for net_top with PROC = 1 (ip_icmp) or 2 (ip_tcp): valid pings get
+           ping_reply(request), everything else is dropped.
+  tcp_*    for net_top with PROC = 2 (ip_tcp): a scripted TCP conversation
+           with the echo server, every FPGA segment spelled out exactly.
 
 Files per set:
-  <set>in.hex    bytes to send on RsRx, one per line. The token "100" means
-                 "wait until the FPGA's output goes quiet".
+  <set>in.hex    bytes to send on RsRx, one per line. Tokens:
+                   "100"  wait until the FPGA's output goes quiet
+                   "101"  wait past one retransmission timeout, then until quiet
   <set>exp.hex   bytes expected back on RsTx
-  <set>meta.txt  "<frames rx'd> <frames tx'd> <bad SLIP frames> <IP drops>"
+  <set>meta.txt  "<frames rx'd> <frames tx'd> <bad SLIP frames> <IP drops> <final TCP state>"
+                 (final TCP state -1 = don't check)
 """
 import os
 import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from netpkt import (END, ESC, check_ipv4, icmp_echo, ipv4,  # noqa: E402
-                    ping_reply, ping_request, slip_encode)
+from netpkt import (ACK, END, ESC, FIN, FPGA_IP, FPGA_SYNACK_OPTIONS, PC_IP,  # noqa: E402
+                    PSH, RST, SYN, SYN_OPTIONS, check_ipv4, icmp_echo, inet_checksum,
+                    ipv4, ping_reply, ping_request, slip_encode, tcp_pseudo, tcp_segment)
 
 MAX_LEN = 1500
 WAIT = "100"
+WAIT_RTO = "101"
 
 
 class Vectors:
     def __init__(self):
         self.tokens, self.expected = [], bytearray()
         self.n_rx = self.n_tx = self.n_slip_bad = self.n_ip_drop = 0
+        self.final_tcp_state = -1
 
     def raw(self, data: bytes):
         self.tokens.extend(f"{b:02x}" for b in data)
 
     def wait(self):
         self.tokens.append(WAIT)
+
+    def wait_rto(self):
+        self.tokens.append(WAIT_RTO)
+
+    def send(self, pkt: bytes):
+        """Frame the IP layer accepts; replies (if any) are added with expect()."""
+        self.raw(slip_encode(pkt))
+        self.n_rx += 1
+
+    def expect(self, pkt: bytes):
+        assert not check_ipv4(pkt), check_ipv4(pkt)
+        self.expected.extend(slip_encode(pkt))
+        self.n_tx += 1
 
     def reply(self, pkt: bytes, reply: bytes):
         """Frame that should produce `reply`."""
@@ -60,8 +80,9 @@ class Vectors:
         with open(os.path.join(out_dir, prefix + "exp.hex"), "w") as f:
             f.write("\n".join(f"{b:02x}" for b in self.expected) + "\n")
         with open(os.path.join(out_dir, prefix + "meta.txt"), "w") as f:
-            f.write(f"{self.n_rx} {self.n_tx} {self.n_slip_bad} {self.n_ip_drop}\n")
-        n_in = sum(1 for t in self.tokens if t != WAIT)
+            f.write(f"{self.n_rx} {self.n_tx} {self.n_slip_bad} {self.n_ip_drop} "
+                    f"{self.final_tcp_state}\n")
+        n_in = sum(1 for t in self.tokens if t not in (WAIT, WAIT_RTO))
         print(f"  {prefix}*: {self.n_tx} replies, {self.n_ip_drop} IP drops, "
               f"{self.n_slip_bad} SLIP drops; {n_in} bytes in, {len(self.expected)} out")
 
@@ -233,9 +254,249 @@ def ping_vectors(rng):
     return v
 
 
+# ======================= tcp set (ip_tcp) =======================
+# Must match the parameters tb_net_top.v gives ip_tcp
+TCP_ISS0 = 0xFFFFFF00       # FIXED_ISS start: sequence numbers wrap in connection 1
+SB_SIZE = 2048              # send buffer = largest window we advertise
+SEND_MSS = 536
+M32 = 0xFFFFFFFF
+
+
+class Fpga:
+    """Builds the exact packets ip_tcp should send."""
+    def __init__(self):
+        self.ip_id = 0          # IP ID counter: +1 per TCP packet the FPGA sends
+        self.conns = 0          # ISS = TCP_ISS0 + conns * 0x01000000
+
+    def next_iss(self):
+        iss = (TCP_ISS0 + self.conns * 0x01000000) & M32
+        self.conns += 1
+        return iss
+
+    def seg(self, dport, seq, ack, flags, win, payload=b"", sport=7, syn_opts=False):
+        pkt = tcp_segment(FPGA_IP, PC_IP, sport, dport, seq, ack, flags, win=win, payload=payload,
+                          options=FPGA_SYNACK_OPTIONS if syn_opts else b"",
+                          ident=self.ip_id, ttl=64, tos=0, flags_frag=0x4000)
+        self.ip_id = (self.ip_id + 1) & 0xFFFF
+        return pkt
+
+
+class Conn:
+    """One PC-side connection to port 7, tracking both directions' sequence numbers."""
+    def __init__(self, v, fpga, sport, pc_isn):
+        self.v, self.f, self.sport = v, fpga, sport
+        self.pc_nxt = pc_isn            # PC's next sequence number
+        self.una = self.nxt = self.end = None   # FPGA snd_una / snd_nxt / buf_end
+        self.rcv = None                 # FPGA rcv_nxt
+
+    # --- PC -> FPGA ---
+    def pc(self, flags, payload=b"", seq=None, ack=None, win=65535, options=b""):
+        return tcp_segment(PC_IP, FPGA_IP, self.sport, 7,
+                           self.pc_nxt if seq is None else seq,
+                           (self.nxt if self.nxt is not None else 0) if ack is None else ack,
+                           flags, win=win, payload=payload, options=options)
+
+    # --- FPGA -> PC ---
+    def free(self):
+        return SB_SIZE - ((self.end - self.una) & M32)
+
+    def fpga(self, flags, payload=b"", seq=None, syn_opts=False, win=None):
+        return self.f.seg(self.sport, self.nxt if seq is None else seq, self.rcv, flags,
+                          self.free() if win is None else win, payload, syn_opts=syn_opts)
+
+    def handshake(self, expect_ack=True):
+        self.iss = self.f.next_iss()
+        self.v.send(self.pc(SYN, options=SYN_OPTIONS, ack=0))
+        self.pc_nxt = (self.pc_nxt + 1) & M32
+        self.rcv = self.pc_nxt
+        self.una = self.end = self.nxt = (self.iss + 1) & M32
+        self.v.expect(self.f.seg(self.sport, self.iss, self.rcv, SYN | ACK, SB_SIZE,
+                                 syn_opts=True))
+        self.v.wait()
+        if expect_ack:
+            self.ack_syn()
+
+    def ack_syn(self):
+        self.v.send(self.pc(ACK))       # completes the handshake; FPGA stays quiet
+        self.v.wait()
+
+    def data(self, payload, win=65535):
+        """PC sends in-order data; FPGA echoes it in MSS-sized segments (window permitting)."""
+        self.v.send(self.pc(ACK | PSH, payload, win=win))
+        self.pc_nxt = (self.pc_nxt + len(payload)) & M32
+        self.rcv = self.pc_nxt
+        self.end = (self.end + len(payload)) & M32
+        if not self.flush(win):
+            self.v.expect(self.fpga(ACK))   # window closed: ACK only, data held
+
+    def flush(self, pc_win):
+        """Expected FPGA output for whatever data the PC's window lets out."""
+        sent_any = False
+        while True:
+            unsent = (self.end - self.nxt) & M32
+            room = ((self.una + pc_win - self.nxt) & M32)
+            n = min(unsent, SEND_MSS, room if room < 0x80000000 else 0)
+            if n == 0:
+                return sent_any
+            off = (self.nxt - self.data_start) & M32
+            self.v.expect(self.fpga(ACK | PSH, self.stream[off:off + n]))
+            self.nxt = (self.nxt + n) & M32
+            sent_any = True
+
+    def pc_ack(self, win=65535, upto=None):
+        """PC acknowledges FPGA data (default: everything sent)."""
+        upto = self.nxt if upto is None else upto
+        self.v.send(self.pc(ACK, ack=upto, win=win))
+        self.una = upto
+
+
+def fix_tcp_checksum(pkt: bytes) -> bytes:
+    b = bytearray(pkt)
+    b[36:38] = b"\x00\x00"
+    b[36:38] = inet_checksum(tcp_pseudo(bytes(b[12:16]), bytes(b[16:20]), len(b) - 20)
+                             + bytes(b[20:])).to_bytes(2, "big")
+    return bytes(b)
+
+
+def tcp_vectors(rng):
+    v = Vectors()
+    f = Fpga()
+    v.final_tcp_state = 0           # back in LISTEN at the end
+
+    def ping(seq):
+        req = ping_request(seq=seq)
+        v.reply(req, ping_reply(req))
+        v.wait()
+
+    ping(1)                                             # ICMP still works
+
+    # ---------- No connection: RSTs and drops ----------
+    seq = 0x11111111
+    v.send(tcp_segment(PC_IP, FPGA_IP, 50000, 80, seq, 0, SYN, options=SYN_OPTIONS))   # closed port
+    v.expect(f.seg(50000, 0, seq + 1, RST | ACK, 0, sport=80)); v.wait()
+    v.send(tcp_segment(PC_IP, FPGA_IP, 50001, 7, seq, 0x2222, ACK))                    # stray ACK
+    v.expect(f.seg(50001, 0x2222, 0, RST, 0)); v.wait()
+    v.send(tcp_segment(PC_IP, FPGA_IP, 50002, 7, seq, 0x2222, ACK | PSH, payload=b"hi"))
+    v.expect(f.seg(50002, 0x2222, 0, RST, 0)); v.wait()
+    v.send(tcp_segment(PC_IP, FPGA_IP, 50003, 7, seq, 0, RST)); v.wait()                # stray RST: ignored
+    syn = tcp_segment(PC_IP, FPGA_IP, 50004, 7, seq, 0, SYN, options=SYN_OPTIONS)
+    bad = bytearray(syn); bad[25] ^= 1                                                  # bad checksum
+    v.ip_drop(bytes(bad)); v.wait()
+    short = bytearray(syn); short[32] = 0x40                                            # data offset 4
+    v.ip_drop(fix_tcp_checksum(bytes(short))); v.wait()
+    huge = bytearray(syn); huge[32] = 0xF0                                              # offset > packet
+    v.ip_drop(fix_tcp_checksum(bytes(huge))); v.wait()
+    v.ip_drop(ipv4(PC_IP, FPGA_IP, 6, bytes(16))); v.wait()                             # truncated header
+    v.ip_drop(tcp_segment(PC_IP, "10.0.0.3", 50005, 7, seq, 0, SYN)); v.wait()          # not our IP
+
+    # ---------- Connection 1: sequence numbers wrap past 2**32 on both sides ----------
+    c = Conn(v, f, 40000, 0xFFFFFFF0)
+    c.handshake()
+    c.data_start, c.stream = c.end, b""
+
+    def send_data(payload, win=65535):
+        c.stream += payload
+        c.data(payload, win)
+        v.wait()
+
+    send_data(b"hello\n")
+    c.pc_ack(); v.wait()
+    ping(2)                                             # ping in the middle of a connection
+    send_data(bytes(rng.choice([END, ESC, rng.randrange(256)]) for _ in range(1000)))  # 2 segments
+    c.pc_ack(); v.wait()
+
+    # Out-of-order and duplicate data: dropped, answered with a duplicate ACK
+    v.send(c.pc(ACK | PSH, b"zzz", seq=c.pc_nxt + 100)); v.expect(c.fpga(ACK)); v.wait()
+    v.send(c.pc(ACK | PSH, b"hello\n", seq=c.pc_nxt - 6)); v.expect(c.fpga(ACK)); v.wait()
+    # ACK for data we never sent: answered with an ACK, ignored
+    v.send(c.pc(ACK, ack=c.nxt + 1000)); v.expect(c.fpga(ACK)); v.wait()
+
+    # The PC's window limits what we send: 300 bytes in, window 100 -> 100 bytes out
+    send_data(bytes(rng.randrange(256) for _ in range(300)), win=100)
+    c.pc_ack(win=1000)                                  # window opens -> the other 200
+    c.flush(1000); v.wait()
+    c.pc_ack(); v.wait()
+
+    # Zero window: data is ACKed but held; a segment bigger than our free space
+    # is refused; a window update releases the held data
+    send_data(bytes(rng.randrange(256) for _ in range(600)), win=0)   # -> ACK only
+    v.send(c.pc(ACK | PSH, bytes(1460), win=0))          # 1460 > 2048 - 600 free: refused
+    v.expect(c.fpga(ACK)); v.wait()
+    c.pc_ack(win=65535, upto=c.una)                     # window update, nothing new ACKed
+    c.flush(65535); v.wait()
+    c.pc_ack(); v.wait()
+
+    # Retransmission: the PC never ACKs, the timer fires, the same segment is resent
+    lost = b"lost?!"
+    c.stream += lost
+    c.data(lost)
+    v.wait_rto()
+    v.expect(c.fpga(ACK | PSH, lost, seq=c.una))
+    c.pc_ack(); v.wait()
+
+    # Go-back-N meets a late ACK: the PC shrinks its window to 100, so after the
+    # timeout only 100 bytes are resent; then the ACK for the *original* 300
+    # arrives. It covers more than was resent but not more than was ever sent
+    # (snd_max), so it must be accepted, not treated as bogus.
+    late = bytes(rng.randrange(256) for _ in range(300))
+    c.stream += late
+    c.data(late); v.wait()
+    c.pc_ack(win=100, upto=c.una)                       # nothing new ACKed, window 100
+    v.wait_rto()
+    off = (c.una - c.data_start) & M32
+    v.expect(c.fpga(ACK | PSH, c.stream[off:off + 100], seq=c.una))
+    c.pc_ack(upto=(c.una + 300) & M32); v.wait()        # ACKs all 300: FPGA stays quiet
+
+    # Close: PC sends FIN, we ACK it and send our own FIN in one segment
+    v.send(c.pc(FIN | ACK)); c.pc_nxt += 1; c.rcv = c.pc_nxt
+    v.expect(c.fpga(FIN | ACK)); c.nxt += 1; v.wait()
+    c.pc_ack(); v.wait()                                # -> LISTEN
+    # A late segment for the closed connection gets a RST
+    v.send(c.pc(ACK | PSH, b"late"))
+    v.expect(f.seg(c.sport, c.nxt, 0, RST, 0)); v.wait()
+
+    # ---------- Connection 2: lost SYN-ACKs, data + FIN in one segment ----------
+    c = Conn(v, f, 40001, 0x01020304)
+    c.handshake(expect_ack=False)
+    v.send(c.pc(SYN, seq=c.pc_nxt - 1, ack=0, options=SYN_OPTIONS))     # PC resends its SYN
+    v.expect(c.f.seg(c.sport, c.iss, c.rcv, SYN | ACK, SB_SIZE, syn_opts=True)); v.wait()
+    v.wait_rto()                                                        # SYN-ACK timeout
+    v.expect(c.f.seg(c.sport, c.iss, c.rcv, SYN | ACK, SB_SIZE, syn_opts=True))
+    c.ack_syn()
+    v.send(c.pc(FIN | ACK | PSH, b"bye"))                               # like `nc -N`
+    c.pc_nxt += 4; c.rcv = c.pc_nxt; c.end += 3
+    v.expect(c.fpga(FIN | ACK | PSH, b"bye")); c.nxt += 4; v.wait()
+    c.pc_ack(); v.wait()
+
+    # ---------- Connection 3: reset by the PC ----------
+    c = Conn(v, f, 40002, 0x7FFFFFFF)
+    c.handshake()
+    v.send(c.pc(RST, seq=c.pc_nxt + 5)); v.wait()       # RST with the wrong seq: ignored
+    v.send(c.pc(ACK | PSH, b"x")); c.pc_nxt += 1; c.rcv = c.pc_nxt; c.end += 1
+    v.expect(c.fpga(ACK | PSH, b"x")); c.nxt += 1; v.wait()           # still connected
+    v.send(c.pc(RST)); v.wait()                         # exact RST: connection closed
+    v.send(c.pc(ACK))
+    v.expect(f.seg(c.sport, c.nxt, 0, RST, 0)); v.wait()
+
+    # ---------- Connection 4 is replaced by a new SYN (connection 5) ----------
+    old = Conn(v, f, 40003, 1000)
+    old.handshake()
+    v.send(old.pc(ACK | PSH, b"A")); old.pc_nxt += 1; old.rcv = old.pc_nxt; old.end += 1
+    v.expect(old.fpga(ACK | PSH, b"A")); old.nxt += 1; v.wait()
+    c = Conn(v, f, 40004, 2000)
+    c.handshake()                                       # the new client takes over
+    v.send(old.pc(ACK)); v.expect(f.seg(old.sport, old.nxt, 0, RST, 0)); v.wait()
+    v.send(c.pc(FIN | ACK)); c.pc_nxt += 1; c.rcv = c.pc_nxt
+    v.expect(c.fpga(FIN | ACK)); c.nxt += 1; v.wait()
+    c.pc_ack(); v.wait()
+    ping(3)
+    return v
+
+
 if __name__ == "__main__":
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "."
     os.makedirs(out_dir, exist_ok=True)
     print("gen_net_vectors:")
     echo_vectors(random.Random(152)).write(out_dir, "echo_")
     ping_vectors(random.Random(152)).write(out_dir, "ping_")
+    tcp_vectors(random.Random(152)).write(out_dir, "tcp_")

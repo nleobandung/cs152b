@@ -1,6 +1,6 @@
 """Packet helpers for testbenches and board tests (standard library only).
 
-SLIP (RFC 1055), IPv4 (RFC 791) and ICMP echo (RFC 792).
+SLIP (RFC 1055), IPv4 (RFC 791), ICMP echo (RFC 792) and TCP (RFC 793).
 """
 import struct
 
@@ -122,4 +122,49 @@ def check_ipv4(pkt: bytes) -> list:
         problems.append(f"IP total length {total} != packet length {len(pkt)}")
     if pkt[9] == 1 and inet_checksum(pkt[ihl:]) != 0:
         problems.append("bad ICMP checksum")
+    if pkt[9] == 6 and inet_checksum(tcp_pseudo(pkt[12:16], pkt[16:20], len(pkt) - ihl) + pkt[ihl:]) != 0:
+        problems.append("bad TCP checksum")
     return problems
+
+
+# ---------------- TCP ----------------
+FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
+FLAG_NAMES = ((SYN, "S"), (FIN, "F"), (RST, "R"), (PSH, "P"), (ACK, "."))
+
+# What Linux/macOS put in a SYN: MSS 1460, window scale, timestamps, SACK-permitted
+SYN_OPTIONS = (b"\x02\x04\x05\xb4" b"\x01\x03\x03\x06"
+               b"\x01\x01\x08\x0a\x12\x34\x56\x78\x00\x00\x00\x00" b"\x04\x02\x00\x00")
+FPGA_SYNACK_OPTIONS = b"\x02\x04\x05\xb4"     # MSS 1460, nothing else
+
+
+def tcp_pseudo(src: bytes, dst: bytes, tcp_len: int) -> bytes:
+    return src + dst + struct.pack("!BBH", 0, 6, tcp_len)
+
+
+def tcp_segment(src: str, dst: str, sport: int, dport: int, seq: int, ack: int, flags: int,
+                win=65535, payload=b"", options=b"", **ip_kw) -> bytes:
+    """IPv4 + TCP packet with correct checksums. seq/ack wrap mod 2**32."""
+    hdr = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF,
+                      (5 + len(options) // 4) << 4, flags, win, 0, 0) + options
+    csum = inet_checksum(tcp_pseudo(ip_aton(src), ip_aton(dst), len(hdr) + len(payload))
+                         + hdr + payload)
+    seg = hdr[:16] + struct.pack("!H", csum) + hdr[18:] + payload
+    return ipv4(src, dst, 6, seg, **ip_kw)
+
+
+def parse_tcp(pkt: bytes) -> dict:
+    ihl = (pkt[0] & 0x0F) * 4
+    t = pkt[ihl:]
+    sport, dport, seq, ack, off, flags, win = struct.unpack("!HHIIBBH", t[:16])
+    return dict(src=".".join(map(str, pkt[12:16])), dst=".".join(map(str, pkt[16:20])),
+                ident=struct.unpack("!H", pkt[4:6])[0], sport=sport, dport=dport,
+                seq=seq, ack=ack, flags=flags, win=win,
+                options=t[20:(off >> 4) * 4], payload=t[(off >> 4) * 4:])
+
+
+def tcp_summary(pkt: bytes) -> str:
+    """One line like tcpdump: 10.0.0.1:40000 > 10.0.0.2:7 [S] seq 5 ack 0 win 65535 len 0"""
+    t = parse_tcp(pkt)
+    fl = "".join(c for bit, c in FLAG_NAMES if t["flags"] & bit)
+    return (f"{t['src']}:{t['sport']} > {t['dst']}:{t['dport']} [{fl}] seq {t['seq']} "
+            f"ack {t['ack']} win {t['win']} len {len(t['payload'])}")
