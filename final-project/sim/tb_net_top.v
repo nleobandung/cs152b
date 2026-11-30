@@ -9,8 +9,9 @@
 //   (default)     ip_tcp   (PROC 2), build/ping_*  ping still works with TCP added
 //   -DTCP_SET     ip_tcp   (PROC 2), build/tcp_*   TCP echo server conversation
 //
-// Stimulus comes from tools/gen_net_vectors.py. Token 102 + 4 characters
-// checks what the seven-segment display shows.
+// Stimulus comes from tools/gen_net_vectors.py. A behavioural Pmod KYPD and
+// buttons let the vectors press keys (tokens 110-11F; 120 btnC, 121 btnL)
+// and check the display (102 + 4 characters).
 // Runs at 3.125 Mbaud (32 clocks per bit) instead of 115200 to keep the
 // simulation fast; the logic is identical, only the divider constants change.
 module tb_net_top;
@@ -41,22 +42,52 @@ module tb_net_top;
     localparam integer RTO_TICKS = 150;
     localparam real    RTO_NS    = 1.0e9 * TICK_CLKS * RTO_TICKS / CLK_HZ;
 
-    reg  clk = 0, btnU = 0, RsRx = 1;
+    reg  clk = 0, btnU = 0, btnC = 0, btnL = 0, RsRx = 1;
     wire RsTx;
     wire [15:0] led;
-    wire [3:0]  an;
+    wire [3:0]  kp_col, kp_row, an;
     wire [6:0]  seg;
     wire        dp;
 
     always #5 clk = ~clk;
 
+    // Keypad and button timing scaled down: 1 us per keypad column, 10 us debounce
+    localparam real PRESS_NS = 40_000;
+
     net_top #(.CLK_HZ(CLK_HZ), .BAUD(BAUD), .PROC(PROC),
               .TCP_TICK_CLKS(TICK_CLKS), .TCP_RTO_TICKS(RTO_TICKS),
               .TCP_FIXED_ISS(1), .TCP_ISS(32'hFFFF_FF00),
+              .KP_COL_CLKS(100), .KP_DEB_SCANS(4), .BTN_CLKS(1000),
               .SEG_REFRESH_W(6)) dut(
-        .clk(clk), .btnU(btnU), .RsRx(RsRx), .RsTx(RsTx), .led(led),
-        .seg(seg), .dp(dp), .an(an)
+        .clk(clk), .btnU(btnU), .btnC(btnC), .btnL(btnL), .RsRx(RsRx), .RsTx(RsTx), .led(led),
+        .kp_col(kp_col), .kp_row(kp_row), .seg(seg), .dp(dp), .an(an)
     );
+
+    // ---------------- Keypad model (Pmod KYPD) ----------------
+    // A pressed key connects its column to its row; rows are pulled up.
+    reg       kp_down = 0;
+    reg [1:0] kp_c = 0, kp_r = 0;
+    genvar gr;
+    generate for (gr = 0; gr < 4; gr = gr + 1) begin : g_row
+        assign kp_row[gr] = (kp_down && kp_r == gr && kp_col[kp_c] === 1'b0) ? 1'b0 : 1'b1;
+    end endgenerate
+
+    task press_key(input [3:0] k);     // layout: 1 2 3 A / 4 5 6 B / 7 8 9 C / 0 F E D
+        begin
+            case (k)
+                4'h1: begin kp_c = 0; kp_r = 0; end  4'h2: begin kp_c = 1; kp_r = 0; end
+                4'h3: begin kp_c = 2; kp_r = 0; end  4'hA: begin kp_c = 3; kp_r = 0; end
+                4'h4: begin kp_c = 0; kp_r = 1; end  4'h5: begin kp_c = 1; kp_r = 1; end
+                4'h6: begin kp_c = 2; kp_r = 1; end  4'hB: begin kp_c = 3; kp_r = 1; end
+                4'h7: begin kp_c = 0; kp_r = 2; end  4'h8: begin kp_c = 1; kp_r = 2; end
+                4'h9: begin kp_c = 2; kp_r = 2; end  4'hC: begin kp_c = 3; kp_r = 2; end
+                4'h0: begin kp_c = 0; kp_r = 3; end  4'hF: begin kp_c = 1; kp_r = 3; end
+                4'hE: begin kp_c = 2; kp_r = 3; end  4'hD: begin kp_c = 3; kp_r = 3; end
+            endcase
+            kp_down = 1; #(PRESS_NS);
+            kp_down = 0; #(PRESS_NS);
+        end
+    endtask
 
     integer errors = 0, tests = 0;
     task check(input cond, input [8*64-1:0] name);
@@ -148,6 +179,20 @@ module tb_net_top;
                 if (tok == 9'h100) wait_quiet;
                 else if (tok == 9'h101) begin       // past the first timeout, not the second
                     #(RTO_NS * 1.6);
+                    wait_quiet;
+                end
+                else if (tok[8:4] == 5'h11) begin   // keypad key
+                    press_key(tok[3:0]);
+                    wait_quiet;
+                end
+                else if (tok == 9'h120) begin       // btnC
+                    btnC = 1; #(PRESS_NS);
+                    btnC = 0; #(PRESS_NS);
+                    wait_quiet;
+                end
+                else if (tok == 9'h121) begin       // btnL
+                    btnL = 1; #(PRESS_NS);
+                    btnL = 0; #(PRESS_NS);
                     wait_quiet;
                 end
                 else if (tok == 9'h102) begin       // check the display: 4 chars follow

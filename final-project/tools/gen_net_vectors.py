@@ -13,6 +13,9 @@ Files per set:
   <set>in.hex    bytes to send on RsRx, one per line. Tokens:
                    "100"  wait until the FPGA's output goes quiet
                    "101"  wait past one retransmission timeout, then until quiet
+                   "11k"  press and release keypad key k (0-f), then wait until quiet
+                   "120"  press and release btnC (send), then wait until quiet
+                   "121"  press and release btnL (delete), then wait until quiet
                    "102"  followed by 4 character codes: check the display shows them
   <set>exp.hex   bytes expected back on RsTx
   <set>meta.txt  "<frames rx'd> <frames tx'd> <bad SLIP frames> <IP drops> <final TCP state>
@@ -49,6 +52,15 @@ class Vectors:
 
     def wait_rto(self):
         self.tokens.append(WAIT_RTO)
+
+    def key(self, k: int):
+        self.tokens.append(f"11{k:x}")
+
+    def send_button(self):
+        self.tokens.append("120")
+
+    def delete_button(self):
+        self.tokens.append("121")
 
     def display(self, text: bytes):
         assert len(text) == 4
@@ -269,6 +281,9 @@ TCP_ISS0 = 0xFFFFFF00       # FIXED_ISS start: sequence numbers wrap in connecti
 SB_SIZE = 2048              # send buffer = largest window we advertise
 SEND_MSS = 536
 M32 = 0xFFFFFFFF
+# rtl/console_app.v: sent when a console connection opens
+GREETING = (b"Hello from the Basys3! Type on the keypad, btnC sends, btnL deletes. "
+            b"Lines you type here show on the display.\n")
 
 
 class Fpga:
@@ -381,6 +396,7 @@ def tcp_vectors(rng):
         v.wait()
 
     ping(1)                                             # ICMP still works
+    v.key(3); v.send_button()                           # no console connection: ignored
 
     # ---------- No connection: RSTs and drops ----------
     seq = 0x11111111
@@ -413,6 +429,7 @@ def tcp_vectors(rng):
 
     send_data(b"hello\n")
     c.pc_ack(); v.wait()
+    v.key(5)                                            # echo connection, not the console: ignored
     ping(2)                                             # ping in the middle of a connection
     send_data(bytes(rng.choice([END, ESC, rng.randrange(256)]) for _ in range(1000)))  # 2 segments
     c.pc_ack(); v.wait()
@@ -511,7 +528,11 @@ def tcp_vectors(rng):
 
 def console_vectors(v, f, rng):
     c = Conn(v, f, 40005, 0x5000, port=23)
-    c.handshake()
+    c.handshake(expect_ack=False)
+    v.send(c.pc(ACK))                                   # connected: the greeting, as one segment
+    c.end = (c.end + len(GREETING)) & M32
+    v.expect(c.fpga(ACK | PSH, GREETING)); c.nxt = c.end; v.wait()
+    c.pc_ack(); v.wait()
 
     def pc_text(payload):                               # PC types: ACKed, not echoed
         v.send(c.pc(ACK | PSH, payload))
@@ -519,17 +540,51 @@ def console_vectors(v, f, rng):
         c.rcv = c.pc_nxt
         v.expect(c.fpga(ACK)); v.wait()
 
-    v.display(b"    ")                                  # new console connection: blank
-    pc_text(bytes(rng.randrange(0x20, 0x7F) for _ in range(1456)))   # bigger than an echo would fit
+    def message(text):                                  # btnC: the draft + newline, one segment
+        v.send_button()
+        msg = text + b"\n"
+        c.end = (c.end + len(msg)) & M32
+        v.expect(c.fpga(ACK | PSH, msg)); c.nxt = c.end
+
+    pc_text(bytes(rng.randrange(0x20, 0x7F) for _ in range(1456)))   # bigger than our free buffer
     pc_text(b"hi AB12\n")                               # display: AB12
     v.send(c.pc(ACK | PSH, b"ZZZZ", seq=c.pc_nxt + 50))  # out of order: dropped, display unchanged
     v.expect(c.fpga(ACK)); v.wait()
     pc_text(b"\r\n\t")                                  # nothing printable: display unchanged
     v.display(b"AB12")
+    v.key(7); v.key(0xC)                                # typing: draft on the display, nothing sent
+    v.display(b"  7C")
+    message(b"7C")
+    v.display(b"AB12")                                  # sent: back to the PC's text
+    c.pc_ack(); v.wait()
+    for k in (1, 2, 3):
+        v.key(k)
+    v.delete_button()                                   # 123 -> 12
+    v.display(b"  12")
+    v.key(4); v.key(0xF)
+    v.display(b"124F")
+    message(b"124F")
+    v.key(0)
+    message(b"0")                                       # second message before the PC ACKs
+    c.pc_ack(); v.wait()
+    v.send_button(); v.delete_button()                  # empty draft: nothing happens
+    for k in range(18):                                 # draft holds 16 characters; the rest are dropped
+        v.key(k % 16)
+    v.display(b"CDEF")
+    message(b"0123456789ABCDEF")
+    c.pc_ack(); v.wait()
+    v.key(9)
+    message(b"9")                                       # lost: resent after the timeout
+    v.wait_rto()
+    v.expect(c.fpga(ACK | PSH, b"9\n", seq=c.una))
+    c.pc_ack(); v.wait()
+    v.key(0xA)                                          # unsent draft is dropped when the PC closes
     v.send(c.pc(FIN | ACK)); c.pc_nxt += 1; c.rcv = c.pc_nxt      # close
     v.expect(c.fpga(FIN | ACK)); c.nxt += 1; v.wait()
     c.pc_ack(); v.wait()
+    v.key(4)                                            # closed: ignored
     return c
+
 
 if __name__ == "__main__":
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "."

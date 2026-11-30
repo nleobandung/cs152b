@@ -10,8 +10,8 @@ IV    := iverilog -g2012 -Wall -Wno-timescale
 
 UART_SRCS := $(RTL)/clk_div.v $(RTL)/uart_rx.v $(RTL)/uart_tx.v $(RTL)/fifo.v $(RTL)/uart.v
 NET_SRCS  := $(RTL)/pkt_buf.v $(RTL)/slip_rx.v $(RTL)/slip_tx.v $(RTL)/pkt_echo.v \
-             $(RTL)/ip_icmp.v $(RTL)/ip_tcp.v $(RTL)/sevenseg.v \
-             $(RTL)/net_top.v
+             $(RTL)/ip_icmp.v $(RTL)/ip_tcp.v $(RTL)/kypd.v \
+             $(RTL)/console_app.v $(RTL)/sevenseg.v $(RTL)/net_top.v
 
 .PHONY: all rx loopback slip echo ping ping_tcp tcp vectors clean
 all: rx loopback slip echo ping ping_tcp tcp

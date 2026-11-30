@@ -10,8 +10,12 @@
 //   0  pkt_echo  sends every packet back unchanged: tests UART + SLIP alone
 //
 //   btnU      -> reset (also automatic at power-up)
-//   seven-segment <- console: the last 4 printable characters received from
-//                    the PC; rightmost dot = console connected
+//   Pmod KYPD on JA -> console: type a message (0-9, A-F)
+//   btnC      -> console: send the message (plus a newline)
+//   btnL      -> console: delete the last character
+//   seven-segment <- console: the message being typed (leftmost dot lit), else
+//                    the last 4 printable characters received from the PC;
+//                    rightmost dot = console connected
 //   led[7:0]  <- packets received (low 8 bits)
 //   led[8]    <- toggles on each packet sent
 //   led[9]    <- TCP connection established (data can flow)
@@ -33,13 +37,21 @@ module net_top #(
     parameter TCP_RTO_TICKS = 1000,     // 1 s first retransmission timeout
     parameter TCP_FIXED_ISS = 0,        // 1: predictable sequence numbers (simulation)
     parameter [31:0] TCP_ISS = 32'h0,
+    // Console inputs / display timing; the testbench shortens these
+    parameter KP_COL_CLKS  = 100_000,   // keypad: 1 ms per column
+    parameter KP_DEB_SCANS = 4,         // keypad: 16 ms debounce
+    parameter BTN_CLKS     = 1_000_000, // btnC: 10 ms debounce
     parameter SEG_REFRESH_W = 18        // display: 0.66 ms per digit
 )(
     input  wire        clk,
     input  wire        btnU,
+    input  wire        btnC,
+    input  wire        btnL,
     input  wire        RsRx,
     output wire        RsTx,
     output wire [15:0] led,
+    output wire [3:0]  kp_col,          // Pmod KYPD columns (COL1..COL4)
+    input  wire [3:0]  kp_row,          // Pmod KYPD rows (ROW1..ROW4)
     output wire [6:0]  seg,
     output wire        dp,
     output wire [3:0]  an
@@ -105,7 +117,7 @@ module net_top #(
     wire              tcp_retx, tcp_rst_sent;
     wire [2:0]        tcp_state;
     wire [31:0]       disp_chars;
-    wire              app_conn;
+    wire              app_conn, composing;
 
     generate if (PROC == 0) begin : g_echo
         pkt_echo #(.ADDR_W(ADDR_W)) u_proc(
@@ -118,7 +130,8 @@ module net_top #(
         assign {ip_drop_bad, ip_drop_not_me, ip_drop_proto, ip_drop_icmp, ip_drop_tcp} = 5'b0;
         assign {tcp_retx, tcp_rst_sent, tcp_state} = 5'b0;
         assign disp_chars = "ECHO";
-        assign app_conn   = 1'b0;
+        assign {app_conn, composing} = 2'b00;
+        assign kp_col     = 4'bzzzz;
     end else if (PROC == 1) begin : g_ip
         wire replied;
         ip_icmp #(.ADDR_W(ADDR_W), .MY_IP(MY_IP)) u_proc(
@@ -133,10 +146,27 @@ module net_top #(
         assign ip_drop_tcp = 1'b0;
         assign {tcp_retx, tcp_rst_sent, tcp_state} = 5'b0;
         assign disp_chars = "PING";
-        assign app_conn   = 1'b0;
+        assign {app_conn, composing} = 2'b00;
+        assign kp_col     = 4'bzzzz;
     end else begin : g_tcp
         wire replied, tcp_sent;
-        wire app_tx_ready, app_rx_new;
+        wire       key_valid, app_tx_valid, app_tx_ready, app_hold, app_rx_new;
+        wire [3:0] key_code;
+        wire [7:0] app_tx_data;
+        wire [31:0] rx_last4, draft_last4;
+        assign disp_chars = composing ? draft_last4 : rx_last4;
+
+        kypd #(.COL_CLKS(KP_COL_CLKS), .DEB_SCANS(KP_DEB_SCANS)) u_kypd(
+            .clk(clk), .rst(rst), .col(kp_col), .row(kp_row),
+            .key_valid(key_valid), .key_code(key_code)
+        );
+
+        console_app #(.BTN_CLKS(BTN_CLKS)) u_app(
+            .clk(clk), .rst(rst), .conn(app_conn),
+            .key_valid(key_valid), .key_code(key_code), .btn_send(btnC), .btn_del(btnL),
+            .tx_data(app_tx_data), .tx_valid(app_tx_valid), .tx_ready(app_tx_ready),
+            .hold(app_hold), .composing(composing), .draft_last4(draft_last4)
+        );
 
         ip_tcp #(.ADDR_W(ADDR_W), .MY_IP(MY_IP),
                  .TICK_CLKS(TCP_TICK_CLKS), .RTO_TICKS(TCP_RTO_TICKS),
@@ -150,9 +180,9 @@ module net_top #(
             .drop_proto(ip_drop_proto), .drop_icmp(ip_drop_icmp), .drop_tcp(ip_drop_tcp),
             .tcp_sent(tcp_sent), .tcp_retx(tcp_retx), .tcp_rst_sent(tcp_rst_sent),
             .tcp_state(tcp_state),
-            .app_conn(app_conn), .app_tx_data(8'h00), .app_tx_valid(1'b0),
-            .app_tx_ready(app_tx_ready), .app_hold(1'b0),
-            .app_rx_last4(disp_chars), .app_rx_new(app_rx_new)
+            .app_conn(app_conn), .app_tx_data(app_tx_data), .app_tx_valid(app_tx_valid),
+            .app_tx_ready(app_tx_ready), .app_hold(app_hold),
+            .app_rx_last4(rx_last4), .app_rx_new(app_rx_new)
         );
     end endgenerate
 
@@ -180,7 +210,7 @@ module net_top #(
 
     // ---------------- Seven-segment display ----------------
     sevenseg #(.REFRESH_W(SEG_REFRESH_W)) u_seg(
-        .clk(clk), .chars(disp_chars), .dots({3'b000, app_conn}),
+        .clk(clk), .chars(disp_chars), .dots({composing, 2'b00, app_conn}),
         .seg(seg), .dp(dp), .an(an)
     );
 

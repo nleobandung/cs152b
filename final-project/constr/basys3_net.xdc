@@ -11,6 +11,10 @@ set_property -dict { PACKAGE_PIN A18  IOSTANDARD LVCMOS33 } [get_ports RsTx]  ;#
 ## Reset button
 set_property -dict { PACKAGE_PIN T18  IOSTANDARD LVCMOS33 } [get_ports btnU]
 
+## Console buttons: btnC sends the typed message, btnL deletes a character
+set_property -dict { PACKAGE_PIN U18  IOSTANDARD LVCMOS33 } [get_ports btnC]
+set_property -dict { PACKAGE_PIN W19  IOSTANDARD LVCMOS33 } [get_ports btnL]
+
 ## Seven-segment display (active low)
 set_property -dict { PACKAGE_PIN W7   IOSTANDARD LVCMOS33 } [get_ports {seg[0]}]  ;# a
 set_property -dict { PACKAGE_PIN W6   IOSTANDARD LVCMOS33 } [get_ports {seg[1]}]  ;# b
@@ -24,6 +28,16 @@ set_property -dict { PACKAGE_PIN U2   IOSTANDARD LVCMOS33 } [get_ports {an[0]}] 
 set_property -dict { PACKAGE_PIN U4   IOSTANDARD LVCMOS33 } [get_ports {an[1]}]
 set_property -dict { PACKAGE_PIN V4   IOSTANDARD LVCMOS33 } [get_ports {an[2]}]
 set_property -dict { PACKAGE_PIN W4   IOSTANDARD LVCMOS33 } [get_ports {an[3]}]   ;# leftmost
+
+## Pmod KYPD on JA (top row: COL4 COL3 COL2 COL1, bottom row: ROW4 ROW3 ROW2 ROW1)
+set_property -dict { PACKAGE_PIN G2   IOSTANDARD LVCMOS33 } [get_ports {kp_col[0]}]  ;# JA4  COL1
+set_property -dict { PACKAGE_PIN J2   IOSTANDARD LVCMOS33 } [get_ports {kp_col[1]}]  ;# JA3  COL2
+set_property -dict { PACKAGE_PIN L2   IOSTANDARD LVCMOS33 } [get_ports {kp_col[2]}]  ;# JA2  COL3
+set_property -dict { PACKAGE_PIN J1   IOSTANDARD LVCMOS33 } [get_ports {kp_col[3]}]  ;# JA1  COL4
+set_property -dict { PACKAGE_PIN G3   IOSTANDARD LVCMOS33 PULLUP true } [get_ports {kp_row[0]}]  ;# JA10 ROW1
+set_property -dict { PACKAGE_PIN H2   IOSTANDARD LVCMOS33 PULLUP true } [get_ports {kp_row[1]}]  ;# JA9  ROW2
+set_property -dict { PACKAGE_PIN K2   IOSTANDARD LVCMOS33 PULLUP true } [get_ports {kp_row[2]}]  ;# JA8  ROW3
+set_property -dict { PACKAGE_PIN H1   IOSTANDARD LVCMOS33 PULLUP true } [get_ports {kp_row[3]}]  ;# JA7  ROW4
 
 ## LEDs
 set_property -dict { PACKAGE_PIN U16  IOSTANDARD LVCMOS33 } [get_ports {led[0]}]
