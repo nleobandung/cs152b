@@ -12,7 +12,9 @@ board's UART, SLIP-framed. Then ordinary tools work:
     sudo tcpdump -ni utun4                             # or Wireshark on utunN
 
 Options:
-    -v          print every packet (like tcpdump)
+    --demo      live ladder diagram of every packet (Mac on the left, FPGA on
+                the right), with retransmissions and connection events marked
+    -v          print every packet as one plain line (like tcpdump)
     --drop 5    randomly drop 5% of packets in each direction (to exercise
                 retransmission / congestion control; replaces Linux's tc netem)
 
@@ -35,6 +37,7 @@ import tty
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from netpkt import END, ESC, ESC_END, ESC_ESC, slip_encode, tcp_summary  # noqa: E402
+from pktview import Ladder  # noqa: E402
 
 PC_IP, FPGA_IP = "10.0.0.1", "10.0.0.2"
 
@@ -166,15 +169,24 @@ def describe(pkt):
 
 
 # ---------------- Main loop ----------------
-def bridge(tun, ser_fd, verbose=False, drop=0.0):
+def bridge(tun, ser_fd, verbose=False, drop=0.0, demo=False):
     dec = SlipDecoder()
+    ladder = Ladder() if demo else None
     rng = random.Random()
     stats = dict(to_fpga=0, from_fpga=0, skipped=0, dropped=0)
     t0 = time.strftime("%H:%M:%S")
 
     def log(arrow, pkt):
-        if verbose:
+        if ladder:
+            for line in ladder.show(arrow.startswith("->"), pkt, dropped="X" in arrow):
+                print(line, flush=True)
+        elif verbose:
             print(f"{time.strftime('%H:%M:%S')} {arrow} {describe(pkt)}", flush=True)
+
+    if ladder:
+        print()
+        for line in ladder.header():
+            print(line)
 
     try:
         while True:
@@ -216,6 +228,7 @@ def main():
     ap.add_argument("--port", help="board UART (default: auto-detect)")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("-v", "--verbose", action="store_true", help="print every packet")
+    ap.add_argument("--demo", action="store_true", help="live ladder diagram of every packet")
     ap.add_argument("--drop", type=float, default=0.0, metavar="PCT",
                     help="randomly drop this %% of packets in each direction")
     args = ap.parse_args()
@@ -231,7 +244,7 @@ def main():
         print(f"dropping {args.drop:g}% of packets in each direction")
     print(f"try: ping {FPGA_IP}   |   nc {FPGA_IP} 7   |   sudo tcpdump -ni {tun.name}")
     print("Ctrl-C to stop")
-    bridge(tun, ser_fd, args.verbose, args.drop / 100)
+    bridge(tun, ser_fd, args.verbose, args.drop / 100, args.demo)
 
 
 if __name__ == "__main__":
