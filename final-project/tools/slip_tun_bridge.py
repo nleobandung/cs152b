@@ -9,6 +9,7 @@ board's UART, SLIP-framed. Then ordinary tools work:
     sudo python3 tools/slip_tun_bridge.py              # auto-detects the board
     ping 10.0.0.2                                      # in another terminal
     nc 10.0.0.2 7                                      # TCP echo
+    nc 10.0.0.2 23                                     # console: keypad <-> display
     sudo tcpdump -ni utun4                             # or Wireshark on utunN
 
 Options:
@@ -242,7 +243,7 @@ def main():
     print(f"{tun.name}: {PC_IP} <-> {FPGA_IP} over {port} @ {args.baud} baud (SLIP)")
     if args.drop:
         print(f"dropping {args.drop:g}% of packets in each direction")
-    print(f"try: ping {FPGA_IP}   |   nc {FPGA_IP} 7   |   sudo tcpdump -ni {tun.name}")
+    print(f"try: ping {FPGA_IP}   |   nc {FPGA_IP} 7 (echo)   |   nc {FPGA_IP} 23 (console)")
     print("Ctrl-C to stop")
     bridge(tun, ser_fd, args.verbose, args.drop / 100, args.demo)
 

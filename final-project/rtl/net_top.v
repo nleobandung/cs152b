@@ -5,11 +5,13 @@
 //   RsRx -> uart -> slip_rx -> [RX pkt_buf] -> processor -> [TX pkt_buf] -> slip_tx -> uart -> RsTx
 //
 // The processor is chosen with PROC:
-//   2  ip_tcp    (default) ping + TCP echo server on port 7
+//   2  ip_tcp    (default) ping + TCP echo server on port 7 + console on port 23
 //   1  ip_icmp   ping only (smaller; the fallback if TCP misbehaves)
 //   0  pkt_echo  sends every packet back unchanged: tests UART + SLIP alone
 //
 //   btnU      -> reset (also automatic at power-up)
+//   seven-segment <- console: the last 4 printable characters received from
+//                    the PC; rightmost dot = console connected
 //   led[7:0]  <- packets received (low 8 bits)
 //   led[8]    <- toggles on each packet sent
 //   led[9]    <- TCP connection established (data can flow)
@@ -30,13 +32,17 @@ module net_top #(
     parameter TCP_TICK_CLKS = 100_000,  // 1 ms
     parameter TCP_RTO_TICKS = 1000,     // 1 s first retransmission timeout
     parameter TCP_FIXED_ISS = 0,        // 1: predictable sequence numbers (simulation)
-    parameter [31:0] TCP_ISS = 32'h0
+    parameter [31:0] TCP_ISS = 32'h0,
+    parameter SEG_REFRESH_W = 18        // display: 0.66 ms per digit
 )(
     input  wire        clk,
     input  wire        btnU,
     input  wire        RsRx,
     output wire        RsTx,
-    output wire [15:0] led
+    output wire [15:0] led,
+    output wire [6:0]  seg,
+    output wire        dp,
+    output wire [3:0]  an
 );
     // ---------------- Reset ----------------
     reg [7:0] por_cnt = 0;
@@ -98,6 +104,8 @@ module net_top #(
     wire              ip_drop_bad, ip_drop_not_me, ip_drop_proto, ip_drop_icmp, ip_drop_tcp;
     wire              tcp_retx, tcp_rst_sent;
     wire [2:0]        tcp_state;
+    wire [31:0]       disp_chars;
+    wire              app_conn;
 
     generate if (PROC == 0) begin : g_echo
         pkt_echo #(.ADDR_W(ADDR_W)) u_proc(
@@ -109,6 +117,8 @@ module net_top #(
         );
         assign {ip_drop_bad, ip_drop_not_me, ip_drop_proto, ip_drop_icmp, ip_drop_tcp} = 5'b0;
         assign {tcp_retx, tcp_rst_sent, tcp_state} = 5'b0;
+        assign disp_chars = "ECHO";
+        assign app_conn   = 1'b0;
     end else if (PROC == 1) begin : g_ip
         wire replied;
         ip_icmp #(.ADDR_W(ADDR_W), .MY_IP(MY_IP)) u_proc(
@@ -122,8 +132,12 @@ module net_top #(
         );
         assign ip_drop_tcp = 1'b0;
         assign {tcp_retx, tcp_rst_sent, tcp_state} = 5'b0;
+        assign disp_chars = "PING";
+        assign app_conn   = 1'b0;
     end else begin : g_tcp
         wire replied, tcp_sent;
+        wire app_tx_ready, app_rx_new;
+
         ip_tcp #(.ADDR_W(ADDR_W), .MY_IP(MY_IP),
                  .TICK_CLKS(TCP_TICK_CLKS), .RTO_TICKS(TCP_RTO_TICKS),
                  .FIXED_ISS(TCP_FIXED_ISS), .ISS_VALUE(TCP_ISS)) u_proc(
@@ -135,7 +149,10 @@ module net_top #(
             .replied(replied), .drop_bad_ip(ip_drop_bad), .drop_not_me(ip_drop_not_me),
             .drop_proto(ip_drop_proto), .drop_icmp(ip_drop_icmp), .drop_tcp(ip_drop_tcp),
             .tcp_sent(tcp_sent), .tcp_retx(tcp_retx), .tcp_rst_sent(tcp_rst_sent),
-            .tcp_state(tcp_state)
+            .tcp_state(tcp_state),
+            .app_conn(app_conn), .app_tx_data(8'h00), .app_tx_valid(1'b0),
+            .app_tx_ready(app_tx_ready), .app_hold(1'b0),
+            .app_rx_last4(disp_chars), .app_rx_new(app_rx_new)
         );
     end endgenerate
 
@@ -159,6 +176,12 @@ module net_top #(
         .rd_data(txb_rd_data), .rd_release(txb_release),
         .out_data(utx_data), .out_valid(utx_valid), .out_ready(utx_ready),
         .pkt_done(slip_tx_pkt)
+    );
+
+    // ---------------- Seven-segment display ----------------
+    sevenseg #(.REFRESH_W(SEG_REFRESH_W)) u_seg(
+        .clk(clk), .chars(disp_chars), .dots({3'b000, app_conn}),
+        .seg(seg), .dp(dp), .an(an)
     );
 
     // ---------------- Status ----------------

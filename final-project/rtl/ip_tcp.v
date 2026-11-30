@@ -1,12 +1,21 @@
 `timescale 1ns / 1ps
 
-// IPv4 + ICMP echo + TCP echo server (RFC 791 / 792 / 793).
+// IPv4 + ICMP echo + TCP server (RFC 791 / 792 / 793).
 // Drop-in replacement for ip_icmp: same buffer ports, more status outputs.
 //
 // ICMP is handled exactly like ip_icmp: echo requests get echo replies.
 //
-// TCP: one connection at a time, server side only, on TCP_PORT (7 = echo).
-// Every byte received is sent back.
+// TCP: one connection at a time, server side only, on one of two ports:
+//   TCP_PORT (7)       echo: every byte received is sent back.
+//   CONSOLE_PORT (23)  console: bytes received are not echoed; the last four
+//                      printable ones are shown on app_rx_last4 (the display).
+//                      Bytes from the app port (keypad, buttons) are sent to
+//                      the PC. 0 disables the console.
+//
+//   App port  app_tx_data/valid/ready appends one byte to the send stream
+//             (console connection only). While app_hold is high, queued app
+//             bytes are not sent yet, so a multi-byte message goes out as one
+//             segment instead of trickling out a byte at a time.
 //
 //   States    LISTEN -> SYN_RCVD -> ESTABLISHED -> CLOSE_WAIT -> LAST_ACK -> LISTEN
 //             (the PC always closes first; we echo what is left, then send our FIN)
@@ -40,6 +49,7 @@ module ip_tcp #(
     parameter        ADDR_W      = 11,
     parameter [31:0] MY_IP       = 32'h0A00_0002,   // 10.0.0.2
     parameter [15:0] TCP_PORT    = 16'd7,           // echo
+    parameter [15:0] CONSOLE_PORT = 16'd23,         // console (0 = none)
     parameter        SB_W        = 11,              // send buffer: 2**SB_W bytes
     parameter        SEND_MSS    = 536,             // largest segment we send
     parameter [15:0] RECV_MSS    = 16'd1460,        // advertised in SYN-ACK (1500 MTU)
@@ -77,7 +87,16 @@ module ip_tcp #(
     output reg               tcp_sent,      // TCP segment queued (any kind)
     output reg               tcp_retx,      // retransmission timeout fired
     output reg               tcp_rst_sent,  // RST queued
-    output wire [2:0]        tcp_state
+    output wire [2:0]        tcp_state,
+
+    // Console application
+    output wire              app_conn,      // console connection established
+    input  wire [7:0]        app_tx_data,   // byte to send to the PC
+    input  wire              app_tx_valid,
+    output wire              app_tx_ready,  // byte taken this cycle when valid && ready
+    input  wire              app_hold,      // don't send queued app bytes yet
+    output reg  [31:0]       app_rx_last4 = 32'h2020_2020,  // last 4 printable bytes received
+    output reg               app_rx_new     // app_rx_last4 updated
 );
     // ---------------- FSM states ----------------
     localparam IDLE      = 5'd0,
@@ -152,6 +171,8 @@ module ip_tcp #(
 
     // ---------------- Connection ----------------
     reg [2:0]  tstate = T_LISTEN;
+    reg [15:0] c_port = TCP_PORT;   // our port for this connection
+    reg        c_echo = 1'b1;       // echo connection (else console)
     reg [31:0] r_ip;                // remote address / port
     reg [15:0] r_port;
     reg [31:0] iss;                 // our initial sequence number
@@ -220,7 +241,7 @@ module ip_tcp #(
 
     reg [16:0] c_avail, c_wnd, c_len;
     always @(posedge clk) begin
-        c_avail = (data_state && !fin_sent) ? unsent[16:0] : 17'd0;
+        c_avail = (data_state && !fin_sent && !(app_hold && !c_echo)) ? unsent[16:0] : 17'd0;
         c_wnd   = wnd_left[31] ? 17'd0 : wnd_left[16:0];
         if (c_wnd == 0 && force_probe && snd_nxt == snd_una) c_wnd = 17'd1;
         c_len   = c_avail;
@@ -236,6 +257,18 @@ module ip_tcp #(
         cand_free   <= data_state ? SB_SIZE_V - in_buf[SB_W:0] : SB_SIZE_V;
         cand_unsent <= c_avail != 0;
     end
+
+    // Window we advertise: echo data waits in the send buffer; console data doesn't
+    wire [SB_W:0] rx_free = c_echo ? cand_free : SB_SIZE_V;
+
+    // App bytes go into the send buffer from IDLE only (nothing else touches
+    // buf_end or the buffer's write port then), at most every other cycle so
+    // cand_free is up to date each time.
+    reg  app_wr_d = 0;
+    reg  [31:0] rx_shadow;          // app_rx_last4 + this segment's bytes, kept if accepted
+    assign app_conn     = (tstate == T_EST) && !c_echo;
+    assign app_tx_ready = app_conn && (state == IDLE) && !app_wr_d && (cand_free != 0);
+    wire   app_wr       = app_tx_valid && app_tx_ready;
 
     // Something is waiting on the PC: unacked data/SYN/FIN, or data the window holds back
     wire outstanding = (tstate != T_LISTEN) && ((snd_nxt != snd_una) || cand_unsent);
@@ -332,6 +365,7 @@ module ip_tcp #(
     wire accept     = est_after && e_plen != 0 && e_seq_ok && e_fits;
     wire fin_ok     = est_after && f_fin && e_seq_ok && (e_plen == 0 || e_fits);
     wire [31:0] iss_new = iss_ctr;
+    wire listen_port = (t_dport == TCP_PORT) || (CONSOLE_PORT != 0 && t_dport == CONSOLE_PORT);
 
     assign tcp_state  = tstate;
     assign rx_addr    = ridx;
@@ -357,6 +391,8 @@ module ip_tcp #(
         tcp_retx     <= 1'b0;
         tcp_rst_sent <= 1'b0;
         new_conn     <= 1'b0;
+        app_rx_new   <= 1'b0;
+        app_wr_d     <= app_wr;
 
         // ---------- Retransmission timer ----------
         tick <= 1'b0;
@@ -382,6 +418,7 @@ module ip_tcp #(
             rto_ticks   <= 0;
             rto_fire    <= 1'b0;
             ip_id       <= 0;
+            app_rx_last4 <= 32'h2020_2020;
         end else begin
             // ---------- Received byte processing (READ pipeline stage 2) ----------
             if (pend) begin
@@ -434,11 +471,14 @@ module ip_tcp #(
                     // Only bytes that fit in the free space are written, so this
                     // never touches unacknowledged data; buf_end only moves if
                     // TCP_APPLY accepts the segment.
-                    if (proto == 8'd6 && paddr > 8'd33 && paddr >= pay_off
-                        && {1'b0, pay_i} < cand_free) begin
-                        sb_we    <= 1'b1;
-                        sb_waddr <= buf_end[SB_W-1:0] + pay_i[SB_W-1:0];
-                        sb_wdata <= b;
+                    if (proto == 8'd6 && paddr > 8'd33 && paddr >= pay_off) begin
+                        if (c_echo && {1'b0, pay_i} < cand_free) begin
+                            sb_we    <= 1'b1;
+                            sb_waddr <= buf_end[SB_W-1:0] + pay_i[SB_W-1:0];
+                            sb_wdata <= b;
+                        end
+                        if (b >= 8'h20 && b < 8'h7F)    // console display: printable only
+                            rx_shadow <= {rx_shadow[23:0], b};
                     end
 
                     // ICMP: copy into the reply, type 8 -> 0, checksum -> 0 for now
@@ -460,6 +500,12 @@ module ip_tcp #(
             // ---------- Control ----------
             case (state)
                 IDLE: begin
+                    if (app_wr) begin                   // app byte -> end of the send stream
+                        sb_we    <= 1'b1;
+                        sb_waddr <= buf_end[SB_W-1:0];
+                        sb_wdata <= app_tx_data;
+                        buf_end  <= buf_end + 1'b1;
+                    end
                     if (rto_fire) begin
                         // Retransmission timeout: go back to the oldest unacked byte
                         tcp_retx  <= 1'b1;
@@ -483,6 +529,7 @@ module ip_tcp #(
                             state       <= DROP;
                         end else begin
                             ridx    <= 0;
+                            rx_shadow <= app_rx_last4;
                             ip_sum  <= 0;
                             l4_sum  <= 0;
                             rep_sum <= 0;
@@ -546,10 +593,10 @@ module ip_tcp #(
 
                 TCP_EVAL: begin
                     e_match     <= (tstate != T_LISTEN) && (src_ip == r_ip)
-                                && (t_sport == r_port) && (t_dport == TCP_PORT);
+                                && (t_sport == r_port) && (t_dport == c_port);
                     e_plen      <= plen_now;
                     e_seq_ok    <= (t_seq == rcv_nxt);
-                    e_fits      <= {1'b0, plen_now} <= cand_free;
+                    e_fits      <= {1'b0, plen_now} <= rx_free;
                     e_ack_new   <= !ack_d1[31] && ack_d1 != 0 && ack_d1 <= ack_d2;
                     e_ack_dup   <= (ack_d1 == 0);
                     e_ack_far   <= !ack_d1[31] && ack_d1 > ack_d2;
@@ -564,9 +611,15 @@ module ip_tcp #(
                 TCP_APPLY: begin
                     state <= RELEASE;
                     if (!e_match || (f_syn && !f_ack && !f_rst && !e_dup_syn)) begin
-                        if (t_dport == TCP_PORT && f_syn && !f_ack && !f_rst) begin
+                        if (listen_port && f_syn && !f_ack && !f_rst) begin
                             // New connection (replaces any current one)
                             tstate      <= T_SYNRCV;
+                            c_port      <= t_dport;
+                            c_echo      <= (t_dport == TCP_PORT);
+                            if (t_dport != TCP_PORT) begin
+                                app_rx_last4 <= 32'h2020_2020;  // blank display
+                                app_rx_new   <= 1'b1;
+                            end
                             r_ip        <= src_ip;
                             r_port      <= t_sport;
                             rcv_nxt     <= t_seq + 1'b1;
@@ -646,7 +699,11 @@ module ip_tcp #(
 
                         // ---- Data and FIN ----
                         if (est_after) begin
-                            if (accept) buf_end <= buf_end + e_plen;
+                            if (accept && c_echo) buf_end <= buf_end + e_plen;
+                            if (accept && !c_echo) begin
+                                app_rx_last4 <= rx_shadow;
+                                app_rx_new   <= 1'b1;
+                            end
                             if (accept || fin_ok)
                                 rcv_nxt <= rcv_nxt + (accept ? e_plen : {ADDR_W{1'b0}}) + fin_ok;
                             if (fin_ok) tstate <= T_CLWAIT;
@@ -691,12 +748,12 @@ module ip_tcp #(
                         o_syn    <= cand_synack;
                         o_fin    <= cand_fin;
                         o_dst    <= r_ip;
-                        o_sport  <= TCP_PORT;
+                        o_sport  <= c_port;
                         o_dport  <= r_port;
                         o_seq    <= cand_synack ? iss : snd_nxt;
                         o_ack    <= rcv_nxt;
                         o_tflags <= {3'b000, 1'b1, (cand_plen != 0), 1'b0, cand_synack, cand_fin};
-                        o_win    <= {{(15-SB_W){1'b0}}, cand_free};
+                        o_win    <= {{(15-SB_W){1'b0}}, rx_free};
                         o_plen   <= cand_plen;
                         o_hlen   <= cand_synack ? 6'd44 : 6'd40;
                         o_totlen <= (cand_synack ? 16'd44 : 16'd40) + cand_plen;

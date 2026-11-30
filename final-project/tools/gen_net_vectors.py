@@ -13,9 +13,10 @@ Files per set:
   <set>in.hex    bytes to send on RsRx, one per line. Tokens:
                    "100"  wait until the FPGA's output goes quiet
                    "101"  wait past one retransmission timeout, then until quiet
+                   "102"  followed by 4 character codes: check the display shows them
   <set>exp.hex   bytes expected back on RsTx
-  <set>meta.txt  "<frames rx'd> <frames tx'd> <bad SLIP frames> <IP drops> <final TCP state>"
-                 (final TCP state -1 = don't check)
+  <set>meta.txt  "<frames rx'd> <frames tx'd> <bad SLIP frames> <IP drops> <final TCP state>
+                  <display>"   (final TCP state -1 = don't check; display = 4 ASCII chars in hex)
 """
 import os
 import random
@@ -36,15 +37,23 @@ class Vectors:
         self.tokens, self.expected = [], bytearray()
         self.n_rx = self.n_tx = self.n_slip_bad = self.n_ip_drop = 0
         self.final_tcp_state = -1
+        self.final_display = b"    "
+        self.n_in = 0
 
     def raw(self, data: bytes):
         self.tokens.extend(f"{b:02x}" for b in data)
+        self.n_in += len(data)
 
     def wait(self):
         self.tokens.append(WAIT)
 
     def wait_rto(self):
         self.tokens.append(WAIT_RTO)
+
+    def display(self, text: bytes):
+        assert len(text) == 4
+        self.tokens.append("102")
+        self.tokens.extend(f"{b:02x}" for b in text)
 
     def send(self, pkt: bytes):
         """Frame the IP layer accepts; replies (if any) are added with expect()."""
@@ -81,8 +90,8 @@ class Vectors:
             f.write("\n".join(f"{b:02x}" for b in self.expected) + "\n")
         with open(os.path.join(out_dir, prefix + "meta.txt"), "w") as f:
             f.write(f"{self.n_rx} {self.n_tx} {self.n_slip_bad} {self.n_ip_drop} "
-                    f"{self.final_tcp_state}\n")
-        n_in = sum(1 for t in self.tokens if t not in (WAIT, WAIT_RTO))
+                    f"{self.final_tcp_state} {self.final_display.hex()}\n")
+        n_in = self.n_in
         print(f"  {prefix}*: {self.n_tx} replies, {self.n_ip_drop} IP drops, "
               f"{self.n_slip_bad} SLIP drops; {n_in} bytes in, {len(self.expected)} out")
 
@@ -282,27 +291,30 @@ class Fpga:
 
 
 class Conn:
-    """One PC-side connection to port 7, tracking both directions' sequence numbers."""
-    def __init__(self, v, fpga, sport, pc_isn):
-        self.v, self.f, self.sport = v, fpga, sport
+    """One PC-side connection (port 7 echo or 23 console), tracking both directions' sequence numbers."""
+    def __init__(self, v, fpga, sport, pc_isn, port=7):
+        self.v, self.f, self.sport, self.port = v, fpga, sport, port
         self.pc_nxt = pc_isn            # PC's next sequence number
         self.una = self.nxt = self.end = None   # FPGA snd_una / snd_nxt / buf_end
         self.rcv = None                 # FPGA rcv_nxt
 
     # --- PC -> FPGA ---
     def pc(self, flags, payload=b"", seq=None, ack=None, win=65535, options=b""):
-        return tcp_segment(PC_IP, FPGA_IP, self.sport, 7,
+        return tcp_segment(PC_IP, FPGA_IP, self.sport, self.port,
                            self.pc_nxt if seq is None else seq,
                            (self.nxt if self.nxt is not None else 0) if ack is None else ack,
                            flags, win=win, payload=payload, options=options)
 
     # --- FPGA -> PC ---
     def free(self):
+        if self.port != 7:              # console: received data isn't buffered
+            return SB_SIZE
         return SB_SIZE - ((self.end - self.una) & M32)
 
     def fpga(self, flags, payload=b"", seq=None, syn_opts=False, win=None):
         return self.f.seg(self.sport, self.nxt if seq is None else seq, self.rcv, flags,
-                          self.free() if win is None else win, payload, syn_opts=syn_opts)
+                          self.free() if win is None else win, payload, sport=self.port,
+                          syn_opts=syn_opts)
 
     def handshake(self, expect_ack=True):
         self.iss = self.f.next_iss()
@@ -311,7 +323,7 @@ class Conn:
         self.rcv = self.pc_nxt
         self.una = self.end = self.nxt = (self.iss + 1) & M32
         self.v.expect(self.f.seg(self.sport, self.iss, self.rcv, SYN | ACK, SB_SIZE,
-                                 syn_opts=True))
+                                 sport=self.port, syn_opts=True))
         self.v.wait()
         if expect_ack:
             self.ack_syn()
@@ -489,9 +501,35 @@ def tcp_vectors(rng):
     v.send(c.pc(FIN | ACK)); c.pc_nxt += 1; c.rcv = c.pc_nxt
     v.expect(c.fpga(FIN | ACK)); c.nxt += 1; v.wait()
     c.pc_ack(); v.wait()
+
+    # ---------- Connection 6: the console on port 23 ----------
+    c = console_vectors(v, f, rng)
     ping(3)
+    v.final_display = b"AB12"
     return v
 
+
+def console_vectors(v, f, rng):
+    c = Conn(v, f, 40005, 0x5000, port=23)
+    c.handshake()
+
+    def pc_text(payload):                               # PC types: ACKed, not echoed
+        v.send(c.pc(ACK | PSH, payload))
+        c.pc_nxt = (c.pc_nxt + len(payload)) & M32
+        c.rcv = c.pc_nxt
+        v.expect(c.fpga(ACK)); v.wait()
+
+    v.display(b"    ")                                  # new console connection: blank
+    pc_text(bytes(rng.randrange(0x20, 0x7F) for _ in range(1456)))   # bigger than an echo would fit
+    pc_text(b"hi AB12\n")                               # display: AB12
+    v.send(c.pc(ACK | PSH, b"ZZZZ", seq=c.pc_nxt + 50))  # out of order: dropped, display unchanged
+    v.expect(c.fpga(ACK)); v.wait()
+    pc_text(b"\r\n\t")                                  # nothing printable: display unchanged
+    v.display(b"AB12")
+    v.send(c.pc(FIN | ACK)); c.pc_nxt += 1; c.rcv = c.pc_nxt      # close
+    v.expect(c.fpga(FIN | ACK)); c.nxt += 1; v.wait()
+    c.pc_ack(); v.wait()
+    return c
 
 if __name__ == "__main__":
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "."

@@ -9,7 +9,8 @@
 //   (default)     ip_tcp   (PROC 2), build/ping_*  ping still works with TCP added
 //   -DTCP_SET     ip_tcp   (PROC 2), build/tcp_*   TCP echo server conversation
 //
-// Stimulus comes from tools/gen_net_vectors.py.
+// Stimulus comes from tools/gen_net_vectors.py. Token 102 + 4 characters
+// checks what the seven-segment display shows.
 // Runs at 3.125 Mbaud (32 clocks per bit) instead of 115200 to keep the
 // simulation fast; the logic is identical, only the divider constants change.
 module tb_net_top;
@@ -43,13 +44,18 @@ module tb_net_top;
     reg  clk = 0, btnU = 0, RsRx = 1;
     wire RsTx;
     wire [15:0] led;
+    wire [3:0]  an;
+    wire [6:0]  seg;
+    wire        dp;
 
     always #5 clk = ~clk;
 
     net_top #(.CLK_HZ(CLK_HZ), .BAUD(BAUD), .PROC(PROC),
               .TCP_TICK_CLKS(TICK_CLKS), .TCP_RTO_TICKS(RTO_TICKS),
-              .TCP_FIXED_ISS(1), .TCP_ISS(32'hFFFF_FF00)) dut(
-        .clk(clk), .btnU(btnU), .RsRx(RsRx), .RsTx(RsTx), .led(led)
+              .TCP_FIXED_ISS(1), .TCP_ISS(32'hFFFF_FF00),
+              .SEG_REFRESH_W(6)) dut(
+        .clk(clk), .btnU(btnU), .RsRx(RsRx), .RsTx(RsTx), .led(led),
+        .seg(seg), .dp(dp), .an(an)
     );
 
     integer errors = 0, tests = 0;
@@ -92,6 +98,7 @@ module tb_net_top;
     reg [7:0] exp [0:65535];
     integer   nexp = 0;
     integer   n_rx, n_tx, n_slip_bad, n_ip_drop, n_tcp_state;
+    reg [31:0] n_display;
 
     task load_expected;
         integer fd, r;
@@ -105,7 +112,8 @@ module tb_net_top;
             end
             $fclose(fd);
             fd = $fopen(F_META, "r");
-            r = $fscanf(fd, "%d %d %d %d %d", n_rx, n_tx, n_slip_bad, n_ip_drop, n_tcp_state);
+            r = $fscanf(fd, "%d %d %d %d %d %h", n_rx, n_tx, n_slip_bad, n_ip_drop, n_tcp_state,
+                        n_display);
             $fclose(fd);
         end
     endtask
@@ -125,6 +133,7 @@ module tb_net_top;
 
     integer fd, r, i, first_bad, nin;
     reg [8:0] tok;
+    reg [31:0] want;
 
     initial begin
         load_expected;
@@ -141,11 +150,25 @@ module tb_net_top;
                     #(RTO_NS * 1.6);
                     wait_quiet;
                 end
+                else if (tok == 9'h102) begin       // check the display: 4 chars follow
+                    for (i = 0; i < 4; i = i + 1) begin
+                        r = $fscanf(fd, "%h\n", tok);
+                        want[31 - 8*i -: 8] = tok[7:0];
+                    end
+                    check(dut.disp_chars == want, "display mid-test");
+                    if (dut.disp_chars != want)
+                        $display("  display shows \"%0s\", expected \"%0s\"", dut.disp_chars, want);
+                end
                 else begin pc_send(tok[7:0]); nin = nin + 1; end
             end
         end
         $fclose(fd);
         wait_quiet;
+
+        // Save what came back (tools/decode_got.py compares it with the expected stream)
+        fd = $fopen({NAME, "_got.hex"}, "w");
+        for (i = 0; i < ngot; i = i + 1) $fdisplay(fd, "%02h", got[i]);
+        $fclose(fd);
 
         // Compare the output stream
         first_bad = -1;
@@ -164,8 +187,12 @@ module tb_net_top;
         check(dut.ip_drops == n_ip_drop, "packets dropped by IPv4/ICMP/TCP checks");
         check(dut.drops_no_buf == 0, "no drops for lack of buffer space");
         check(led[15:14] == 2'b00 && bad_stop == 0, "no UART framing errors / overflows");
-        if (n_tcp_state >= 0)
+        if (n_tcp_state >= 0) begin
             check(dut.tcp_state == n_tcp_state, "TCP connection state at the end");
+            check(dut.disp_chars == n_display, "console text on the display");
+            if (dut.disp_chars != n_display)
+                $display("  display shows \"%0s\", expected \"%0s\"", dut.disp_chars, n_display);
+        end
 
         $display("  %0d bytes in, %0d bytes out; %0d frames in, %0d packets out, %0d SLIP drops, %0d IP drops",
                  nin, ngot, dut.rx_pkts, dut.tx_pkts, dut.drops_bad, dut.ip_drops);
