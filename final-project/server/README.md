@@ -5,11 +5,15 @@
 - **Board to web:** a message typed on the keypad (btnC sends it) appears on the page.
 - **Web to board:** a message sent from the page scrolls across the seven-segment display, as `name: text`.
 
-The board opens a TCP connection to the server on port **5023** and keeps it open. If the connection drops, the board reconnects every 3 s. The web page runs on port **8080**. The server uses only the Python standard library, so there is nothing to install.
+The board opens a TCP connection to the server and keeps it open. If the connection drops, the board reconnects every 3 s. The web page runs on port **8080**. The server uses only the Python standard library, so there is nothing to install.
 
-## 1. Test locally first (server on the Mac)
+The board's server address and port are `SERVER_IP` and `SERVER_PORT` in [`rtl/net_top.v`](../rtl/net_top.v). They are currently set to the cloud VM, `34.172.7.53`, on port **443**.
 
-The board's default server address is `10.0.0.1`, which is the Mac's end of the SLIP link.
+The board uses port 443 because the campus Wi-Fi blocks outgoing connections on uncommon ports like 5023, while 443 (HTTPS) is open almost everywhere. Nothing is actually encrypted; only the port number matters to the network.
+
+## 1. Run it locally (server on the Mac)
+
+Build the board with `SERVER_IP = 32'h0A00_0001` (10.0.0.1, the Mac's end of the SLIP link) and `SERVER_PORT = 16'd5023`. Then:
 
 ```
 sudo python3 tools/slip_tun_bridge.py --demo     # terminal 1
@@ -21,22 +25,26 @@ Within 3 s the board connects. The page shows "board online", and `online` scrol
 
 If the server isn't running, the board's connection attempt is refused every 3 s. The `--demo` ladder shows this as a SYN followed by a RST, and it is expected.
 
-## 2. Run it on a cloud VM
+## 2. Run it on a cloud VM (the current setup)
 
-1. Create a small Ubuntu VM with a static public IP.
-2. In the provider's firewall, allow inbound TCP **5023** and **8080**. If `ufw` is enabled on the VM, also run `sudo ufw allow 5023,8080/tcp`.
-3. Copy the server to the VM and start it:
+1. Create a small Ubuntu VM. In GCP, make its external IP static: **VPC network → IP addresses → Promote to static**.
+2. Allow inbound TCP **443** and **8080**. In GCP, use Cloud Shell:
    ```
-   scp server/chat_server.py ubuntu@VM_IP:
-   ssh ubuntu@VM_IP 'python3 chat_server.py'
+   gcloud compute firewall-rules create basys3-chat --network=default \
+     --direction=INGRESS --action=allow --rules=tcp:443,tcp:8080 --source-ranges=0.0.0.0/0
    ```
-   To keep the server running after you log out, see the systemd section below.
-4. Set the board's server address to the VM's IP in [`rtl/net_top.v`](../rtl/net_top.v), using `SERVER_IP`. For example, `34.120.5.6` becomes `32'h2278_0506`. Then rebuild the bitstream and program the board.
-5. On the Mac, share the internet connection with the board:
+3. Copy `chat_server.py` to the VM and start it with the board port on 443. Ports below 1024 need root:
+   ```
+   sudo python3 chat_server.py --board-port 443
+   ```
+   To keep it running after you log out, see the systemd section below.
+4. Optionally, check the server without the board. From the Mac, `nc VM_IP 443` should make the page show "board online".
+5. Set `SERVER_IP` in [`rtl/net_top.v`](../rtl/net_top.v) to the VM's IP in hex (for example, `34.172.7.53` becomes `32'h22AC_0735`) and `SERVER_PORT` to `16'd443`. Then rebuild the bitstream and program the board.
+6. On the Mac, share the internet connection with the board:
    ```
    sudo python3 tools/slip_tun_bridge.py --demo --nat
    ```
-6. Share `http://VM_IP:8080` with others.
+7. Share `http://VM_IP:8080` with others.
 
 `--nat` turns on IP forwarding and adds a NAT rule for `10.0.0.2`. Pressing Ctrl-C removes both.
 
@@ -50,9 +58,8 @@ Description=Basys3 chat server
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/python3 /home/ubuntu/chat_server.py
+ExecStart=/usr/bin/python3 /home/YOUR_USER/chat_server.py --board-port 443
 Restart=always
-User=ubuntu
 
 [Install]
 WantedBy=multi-user.target

@@ -72,7 +72,7 @@ module tb_net_top;
               .TCP_TICK_CLKS(TICK_CLKS), .TCP_RTO_TICKS(RTO_TICKS),
               .TCP_FIXED_ISS(1), .TCP_ISS(32'hFFFF_FF00),
               .KP_COL_CLKS(100), .KP_DEB_SCANS(4), .BTN_CLKS(1000),
-              .SERVER_IP(SERVER_IP), .RECONNECT_CLKS(2_000_000),
+              .SERVER_IP(SERVER_IP), .SERVER_PORT(16'd5023), .RECONNECT_CLKS(2_000_000),
               .SCROLL_CLKS(32'hFFFF_FFFF), .SEG_REFRESH_W(6)) dut(
         .clk(clk), .btnU(btnU), .btnC(btnC), .btnL(btnL), .RsRx(RsRx), .RsTx(RsTx), .led(led),
         .kp_col(kp_col), .kp_row(kp_row), .seg(seg), .dp(dp), .an(an)

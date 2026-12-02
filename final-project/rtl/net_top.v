@@ -40,8 +40,11 @@ module net_top #(
     parameter TCP_FIXED_ISS = 0,        // 1: predictable sequence numbers (simulation)
     parameter [31:0] TCP_ISS = 32'h0,
     // Console inputs / display timing; the testbench shortens these
-    parameter [31:0] SERVER_IP = 32'h0A00_0001,   // chat server: 10.0.0.1 = the Mac
-    parameter [15:0] SERVER_PORT = 16'd5023,
+    // Chat server: the cloud VM 34.172.7.53, on port 443 because restrictive
+    // networks (campus Wi-Fi) block uncommon ports like 5023. To use a server
+    // on the Mac instead: 32'h0A00_0001 (10.0.0.1). 0 turns the client off.
+    parameter [31:0] SERVER_IP = 32'h22AC_0735,
+    parameter [15:0] SERVER_PORT = 16'd443,
     parameter RECONNECT_CLKS = 300_000_000,     // 3 s between connection attempts
     parameter SCROLL_CLKS  = 30_000_000, // display: 0.3 s per scroll step
     parameter KP_COL_CLKS  = 100_000,   // keypad: 1 ms per column
