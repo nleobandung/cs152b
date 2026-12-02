@@ -18,6 +18,10 @@ Options:
     -v          print every packet as one plain line (like tcpdump)
     --drop 5    randomly drop 5% of packets in each direction (to exercise
                 retransmission / congestion control; replaces Linux's tc netem)
+    --nat       share this computer's internet connection with the board, so
+                it can reach a server outside 10.0.0.x (the cloud chat server).
+                Turns on IP forwarding and NATs 10.0.0.2 behind the default
+                interface; both are undone on Ctrl-C.
 
 Standard library only (no pyserial), so it runs under plain `sudo python3`.
 Needs root to create the interface. Ctrl-C removes the interface.
@@ -121,6 +125,66 @@ class LinuxTun:
 
     def write(self, pkt):
         os.write(self.fd, pkt)
+
+
+# ---------------- NAT (--nat) ----------------
+def default_interface():
+    if sys.platform == "darwin":
+        out = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            if line.strip().startswith("interface:"):
+                return line.split()[-1]
+    else:
+        out = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True).stdout
+        parts = out.split()
+        if "dev" in parts:
+            return parts[parts.index("dev") + 1]
+    sys.exit("--nat: no default route (is this computer online?)")
+
+
+class Nat:
+    """IP forwarding + source NAT for the board, undone by close()."""
+    ANCHOR = "com.apple/250.slip_bridge"     # macOS pf.conf evaluates nat-anchor "com.apple/*"
+
+    def __init__(self):
+        self.ifname = default_interface()
+        self.token = None
+        if sys.platform == "darwin":
+            self.fwd_key = "net.inet.ip.forwarding"
+            self.old_fwd = self.sysctl_get()
+            subprocess.run(["sysctl", "-w", f"{self.fwd_key}=1"], check=True, capture_output=True)
+            # Our rule lives in an anchor, which only runs if the main ruleset
+            # (normally /etc/pf.conf) has nat-anchor "com.apple/*"
+            loaded = subprocess.run(["pfctl", "-s", "nat"], capture_output=True, text=True).stdout
+            if 'nat-anchor "com.apple/*"' not in loaded:
+                subprocess.run(["pfctl", "-f", "/etc/pf.conf"], check=True, capture_output=True)
+            rule = f"nat on {self.ifname} inet from {FPGA_IP} to any -> ({self.ifname})\n"
+            subprocess.run(["pfctl", "-a", self.ANCHOR, "-f", "-"], input=rule, text=True,
+                           check=True, capture_output=True)
+            out = subprocess.run(["pfctl", "-E"], capture_output=True, text=True)
+            for line in (out.stdout + out.stderr).splitlines():
+                if line.startswith("Token"):
+                    self.token = line.split(":")[-1].strip()
+        else:
+            self.fwd_key = "net.ipv4.ip_forward"
+            self.old_fwd = self.sysctl_get()
+            subprocess.run(["sysctl", "-w", f"{self.fwd_key}=1"], check=True, capture_output=True)
+            self.rule = ["POSTROUTING", "-t", "nat", "-s", FPGA_IP, "-o", self.ifname, "-j", "MASQUERADE"]
+            subprocess.run(["iptables", "-A"] + self.rule, check=True)
+        print(f"NAT: 10.0.0.2 -> internet via {self.ifname}")
+
+    def sysctl_get(self):
+        return subprocess.run(["sysctl", "-n", self.fwd_key], capture_output=True, text=True).stdout.strip()
+
+    def close(self):
+        if sys.platform == "darwin":
+            subprocess.run(["pfctl", "-a", self.ANCHOR, "-F", "all"], capture_output=True)
+            if self.token:
+                subprocess.run(["pfctl", "-X", self.token], capture_output=True)
+        else:
+            subprocess.run(["iptables", "-D"] + self.rule, capture_output=True)
+        subprocess.run(["sysctl", "-w", f"{self.fwd_key}={self.old_fwd or 0}"], capture_output=True)
+        print("NAT removed")
 
 
 # ---------------- SLIP stream decoder ----------------
@@ -232,6 +296,8 @@ def main():
     ap.add_argument("--demo", action="store_true", help="live ladder diagram of every packet")
     ap.add_argument("--drop", type=float, default=0.0, metavar="PCT",
                     help="randomly drop this %% of packets in each direction")
+    ap.add_argument("--nat", action="store_true",
+                    help="let the board reach the internet through this computer")
     args = ap.parse_args()
 
     if os.geteuid() != 0:
@@ -244,8 +310,13 @@ def main():
     if args.drop:
         print(f"dropping {args.drop:g}% of packets in each direction")
     print(f"try: ping {FPGA_IP}   |   nc {FPGA_IP} 7 (echo)   |   nc {FPGA_IP} 23 (console)")
+    nat = Nat() if args.nat else None
     print("Ctrl-C to stop")
-    bridge(tun, ser_fd, args.verbose, args.drop / 100, args.demo)
+    try:
+        bridge(tun, ser_fd, args.verbose, args.drop / 100, args.demo)
+    finally:
+        if nat:
+            nat.close()
 
 
 if __name__ == "__main__":

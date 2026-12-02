@@ -6,6 +6,8 @@
 //
 // The processor is chosen with PROC:
 //   2  ip_tcp    (default) ping + TCP echo server on port 7 + console on port 23
+//                + chat client: keeps a connection open to SERVER_IP:SERVER_PORT
+//                (SERVER_IP = 0: no client)
 //   1  ip_icmp   ping only (smaller; the fallback if TCP misbehaves)
 //   0  pkt_echo  sends every packet back unchanged: tests UART + SLIP alone
 //
@@ -14,8 +16,8 @@
 //   btnC      -> console: send the message (plus a newline)
 //   btnL      -> console: delete the last character
 //   seven-segment <- console: the message being typed (leftmost dot lit), else
-//                    the last 4 printable characters received from the PC;
-//                    rightmost dot = console connected
+//                    the last line received (scrolling if longer than 4);
+//                    rightmost dot = console / chat connected
 //   led[7:0]  <- packets received (low 8 bits)
 //   led[8]    <- toggles on each packet sent
 //   led[9]    <- TCP connection established (data can flow)
@@ -38,6 +40,10 @@ module net_top #(
     parameter TCP_FIXED_ISS = 0,        // 1: predictable sequence numbers (simulation)
     parameter [31:0] TCP_ISS = 32'h0,
     // Console inputs / display timing; the testbench shortens these
+    parameter [31:0] SERVER_IP = 32'h0A00_0001,   // chat server: 10.0.0.1 = the Mac
+    parameter [15:0] SERVER_PORT = 16'd5023,
+    parameter RECONNECT_CLKS = 300_000_000,     // 3 s between connection attempts
+    parameter SCROLL_CLKS  = 30_000_000, // display: 0.3 s per scroll step
     parameter KP_COL_CLKS  = 100_000,   // keypad: 1 ms per column
     parameter KP_DEB_SCANS = 4,         // keypad: 16 ms debounce
     parameter BTN_CLKS     = 1_000_000, // btnC: 10 ms debounce
@@ -150,25 +156,28 @@ module net_top #(
         assign kp_col     = 4'bzzzz;
     end else begin : g_tcp
         wire replied, tcp_sent;
-        wire       key_valid, app_tx_valid, app_tx_ready, app_hold, app_rx_new;
+        wire       key_valid, app_tx_valid, app_tx_ready, app_hold;
+        wire       app_client, app_connect, app_rx_valid;
         wire [3:0] key_code;
-        wire [7:0] app_tx_data;
-        wire [31:0] rx_last4, draft_last4;
-        assign disp_chars = composing ? draft_last4 : rx_last4;
+        wire [7:0] app_tx_data, app_rx_data;
 
         kypd #(.COL_CLKS(KP_COL_CLKS), .DEB_SCANS(KP_DEB_SCANS)) u_kypd(
             .clk(clk), .rst(rst), .col(kp_col), .row(kp_row),
             .key_valid(key_valid), .key_code(key_code)
         );
 
-        console_app #(.BTN_CLKS(BTN_CLKS)) u_app(
-            .clk(clk), .rst(rst), .conn(app_conn),
+        console_app #(.BTN_CLKS(BTN_CLKS), .SCROLL_CLKS(SCROLL_CLKS),
+                      .CLIENT(SERVER_IP != 0), .RECONNECT_CLKS(RECONNECT_CLKS)) u_app(
+            .clk(clk), .rst(rst), .conn(app_conn), .client(app_client),
+            .tcp_idle(tcp_state == 3'd0), .connect(app_connect),
+            .rx_data(app_rx_data), .rx_valid(app_rx_valid),
             .key_valid(key_valid), .key_code(key_code), .btn_send(btnC), .btn_del(btnL),
             .tx_data(app_tx_data), .tx_valid(app_tx_valid), .tx_ready(app_tx_ready),
-            .hold(app_hold), .composing(composing), .draft_last4(draft_last4)
+            .hold(app_hold), .composing(composing), .disp(disp_chars)
         );
 
         ip_tcp #(.ADDR_W(ADDR_W), .MY_IP(MY_IP),
+                 .SERVER_IP(SERVER_IP), .SERVER_PORT(SERVER_PORT),
                  .TICK_CLKS(TCP_TICK_CLKS), .RTO_TICKS(TCP_RTO_TICKS),
                  .FIXED_ISS(TCP_FIXED_ISS), .ISS_VALUE(TCP_ISS)) u_proc(
             .clk(clk), .rst(rst),
@@ -180,9 +189,10 @@ module net_top #(
             .drop_proto(ip_drop_proto), .drop_icmp(ip_drop_icmp), .drop_tcp(ip_drop_tcp),
             .tcp_sent(tcp_sent), .tcp_retx(tcp_retx), .tcp_rst_sent(tcp_rst_sent),
             .tcp_state(tcp_state),
-            .app_conn(app_conn), .app_tx_data(app_tx_data), .app_tx_valid(app_tx_valid),
+            .app_conn(app_conn), .app_client(app_client), .app_connect(app_connect),
+            .app_tx_data(app_tx_data), .app_tx_valid(app_tx_valid),
             .app_tx_ready(app_tx_ready), .app_hold(app_hold),
-            .app_rx_last4(rx_last4), .app_rx_new(app_rx_new)
+            .app_rx_data(app_rx_data), .app_rx_valid(app_rx_valid)
         );
     end endgenerate
 

@@ -13,8 +13,8 @@ NET_SRCS  := $(RTL)/pkt_buf.v $(RTL)/slip_rx.v $(RTL)/slip_tx.v $(RTL)/pkt_echo.
              $(RTL)/ip_icmp.v $(RTL)/ip_tcp.v $(RTL)/kypd.v \
              $(RTL)/console_app.v $(RTL)/sevenseg.v $(RTL)/net_top.v
 
-.PHONY: all rx loopback slip echo ping ping_tcp tcp vectors clean
-all: rx loopback slip echo ping ping_tcp tcp
+.PHONY: all rx loopback slip echo ping ping_tcp tcp client vectors clean
+all: rx loopback slip echo ping ping_tcp tcp client
 
 rx: | $(BUILD)
 	$(IV) -o $(BUILD)/tb_uart_rx.vvp tb_uart_rx.v $(RTL)/uart_rx.v $(RTL)/clk_div.v
@@ -47,6 +47,11 @@ ping_tcp: vectors
 tcp: vectors
 	$(IV) -DTCP_SET -o $(BUILD)/tb_net_tcp.vvp tb_net_top.v $(UART_SRCS) $(NET_SRCS)
 	cd $(BUILD) && vvp -n tb_net_tcp.vvp
+
+# ... and the board as a chat client (the testbench is the server)
+client: vectors
+	$(IV) -DCLIENT_SET -o $(BUILD)/tb_net_client.vvp tb_net_top.v $(UART_SRCS) $(NET_SRCS)
+	cd $(BUILD) && vvp -n tb_net_client.vvp
 
 vectors: | $(BUILD)
 	python3 $(TOOLS)/gen_net_vectors.py $(BUILD)

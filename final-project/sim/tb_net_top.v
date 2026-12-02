@@ -7,7 +7,9 @@
 //   -DECHO_MODE   pkt_echo (PROC 0), build/echo_*  SLIP edge cases
 //   -DPING_ONLY   ip_icmp  (PROC 1), build/ping_*  the ping milestone
 //   (default)     ip_tcp   (PROC 2), build/ping_*  ping still works with TCP added
-//   -DTCP_SET     ip_tcp   (PROC 2), build/tcp_*   TCP echo server conversation
+//   -DTCP_SET     ip_tcp   (PROC 2), build/tcp_*   TCP echo server + port-23 console
+//   -DCLIENT_SET  ip_tcp   (PROC 2), build/client_*  the board as a chat client
+//                 (the testbench plays the server at 10.0.0.1:5023)
 //
 // Stimulus comes from tools/gen_net_vectors.py. A behavioural Pmod KYPD and
 // buttons let the vectors press keys (tokens 110-11F; 120 btnC, 121 btnL)
@@ -26,6 +28,10 @@ module tb_net_top;
     localparam PROC = 1;
     localparam [8*16-1:0] F_IN = "ping_in.hex", F_EXP = "ping_exp.hex", F_META = "ping_meta.txt";
     localparam [8*8-1:0]  NAME = "ping";
+`elsif CLIENT_SET
+    localparam PROC = 2;
+    localparam [8*16-1:0] F_IN = "client_in.hex", F_EXP = "client_exp.hex", F_META = "client_meta.txt";
+    localparam [8*8-1:0]  NAME = "client";
 `elsif TCP_SET
     localparam PROC = 2;
     localparam [8*16-1:0] F_IN = "tcp_in.hex", F_EXP = "tcp_exp.hex", F_META = "tcp_meta.txt";
@@ -41,6 +47,14 @@ module tb_net_top;
     localparam integer TICK_CLKS = 10_000;
     localparam integer RTO_TICKS = 150;
     localparam real    RTO_NS    = 1.0e9 * TICK_CLKS * RTO_TICKS / CLK_HZ;
+
+    // Chat client: only in the client set; reconnects 20 ms after a connection
+    // ends (inside one "101" wait). Lines never scroll during a test.
+`ifdef CLIENT_SET
+    localparam [31:0] SERVER_IP = 32'h0A00_0001;
+`else
+    localparam [31:0] SERVER_IP = 32'h0;
+`endif
 
     reg  clk = 0, btnU = 0, btnC = 0, btnL = 0, RsRx = 1;
     wire RsTx;
@@ -58,7 +72,8 @@ module tb_net_top;
               .TCP_TICK_CLKS(TICK_CLKS), .TCP_RTO_TICKS(RTO_TICKS),
               .TCP_FIXED_ISS(1), .TCP_ISS(32'hFFFF_FF00),
               .KP_COL_CLKS(100), .KP_DEB_SCANS(4), .BTN_CLKS(1000),
-              .SEG_REFRESH_W(6)) dut(
+              .SERVER_IP(SERVER_IP), .RECONNECT_CLKS(2_000_000),
+              .SCROLL_CLKS(32'hFFFF_FFFF), .SEG_REFRESH_W(6)) dut(
         .clk(clk), .btnU(btnU), .btnC(btnC), .btnL(btnL), .RsRx(RsRx), .RsTx(RsTx), .led(led),
         .kp_col(kp_col), .kp_row(kp_row), .seg(seg), .dp(dp), .an(an)
     );
@@ -200,9 +215,10 @@ module tb_net_top;
                         r = $fscanf(fd, "%h\n", tok);
                         want[31 - 8*i -: 8] = tok[7:0];
                     end
-                    check(dut.disp_chars == want, "display mid-test");
-                    if (dut.disp_chars != want)
-                        $display("  display shows \"%0s\", expected \"%0s\"", dut.disp_chars, want);
+                    check(dut.disp_chars === want, "display mid-test");
+                    if (dut.disp_chars !== want)
+                        $display("  display shows \"%0s\" (%h), expected \"%0s\"",
+                                 dut.disp_chars, dut.disp_chars, want);
                 end
                 else begin pc_send(tok[7:0]); nin = nin + 1; end
             end
@@ -234,8 +250,8 @@ module tb_net_top;
         check(led[15:14] == 2'b00 && bad_stop == 0, "no UART framing errors / overflows");
         if (n_tcp_state >= 0) begin
             check(dut.tcp_state == n_tcp_state, "TCP connection state at the end");
-            check(dut.disp_chars == n_display, "console text on the display");
-            if (dut.disp_chars != n_display)
+            check(dut.disp_chars === n_display, "console text on the display");
+            if (dut.disp_chars !== n_display)
                 $display("  display shows \"%0s\", expected \"%0s\"", dut.disp_chars, n_display);
         end
 

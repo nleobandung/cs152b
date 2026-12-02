@@ -1,23 +1,39 @@
 `timescale 1ns / 1ps
 
-// The board side of the TCP console (port 23): what the board sends to the PC.
+// The board side of the console: the port-23 console (the PC connects to us)
+// and the chat client (we connect to the server). Both work the same way:
 //
-//   - When a console connection opens, a greeting line.
-//   - Messages typed on the keypad: keys (0-9, A-F) go into a draft of up to
-//     DRAFT_MAX characters, shown on the display while it is being typed.
-//     btnL deletes the last character; btnC sends the draft plus a newline
-//     as one TCP segment.
+//   Sending   keypad keys (0-9, A-F) go into a draft of up to DRAFT_MAX
+//             characters, shown on the display while it is being typed. btnL
+//             deletes the last character; btnC sends the draft plus a newline
+//             as one TCP segment. On the port-23 console a greeting line goes
+//             out first.
+//   Receiving text arrives a line at a time (up to LINE_MAX printable
+//             characters; the rest of a longer line is dropped). Each
+//             complete line is shown on the display: right-aligned if it
+//             fits, else scrolling past one character every SCROLL_CLKS.
+//   Client    with CLIENT = 1, whenever no connection is open, wait
+//             RECONNECT_CLKS and ask ip_tcp to connect to the server.
 //
-// app_hold is high while a message (or the greeting) is being queued, so
-// it leaves as one segment instead of a byte at a time. Presses while no
-// console is connected, or while a message is going out, are ignored.
+// hold is high while a message (or the greeting) is being queued, so it
+// leaves as one segment instead of a byte at a time. Key presses while not
+// connected, or while a message is going out, are ignored.
 module console_app #(
-    parameter BTN_CLKS  = 1_000_000,        // button debounce: 10 ms at 100 MHz
-    parameter DRAFT_MAX = 16
+    parameter BTN_CLKS       = 1_000_000,       // button debounce: 10 ms at 100 MHz
+    parameter DRAFT_MAX      = 16,
+    parameter LINE_MAX       = 32,
+    parameter SCROLL_CLKS    = 30_000_000,      // 0.3 s per scroll step
+    parameter CLIENT         = 0,
+    parameter RECONNECT_CLKS = 300_000_000      // 3 s between connection attempts
 )(
     input  wire        clk,
     input  wire        rst,
     input  wire        conn,                // console connection established
+    input  wire        client,              // ... and it is our client connection
+    input  wire        tcp_idle,            // no connection open at all
+    output wire        connect,             // to ip_tcp: open the client connection
+    input  wire [7:0]  rx_data,             // console bytes received
+    input  wire        rx_valid,
     input  wire        key_valid,
     input  wire [3:0]  key_code,
     input  wire        btn_send,            // btnC (raw)
@@ -27,7 +43,7 @@ module console_app #(
     input  wire        tx_ready,
     output wire        hold,
     output wire        composing,           // the draft is not empty
-    output reg  [31:0] draft_last4          // last 4 draft characters, space padded
+    output reg  [31:0] disp                 // what the display shows
 );
     localparam GREET_LEN = 110;
     localparam [8*GREET_LEN-1:0] GREET =
@@ -57,12 +73,76 @@ module console_app #(
         greet_byte = GREET[8 * (GREET_LEN - 1 - i) +: 8];
     endfunction
 
-    // Display: the draft's last 4 characters, right-aligned
-    integer j;
-    always @* begin
-        for (j = 0; j < 4; j = j + 1)
-            draft_last4[8*j +: 8] = (dlen > j) ? draft[dlen - 1 - j] : 8'h20;
+    // ---- Received lines ----
+    localparam LW = $clog2(LINE_MAX + 1);
+    reg [8*LINE_MAX-1:0] line = 0, msg = 0;   // char i at [8*i +: 8]
+    reg [LW-1:0]         llen = 0, mlen = 0;
+    reg [LW:0]           pos = 0;             // scroll position: first char shown
+    reg [31:0]           scnt = 0;
+
+    wire printable = rx_data >= 8'h20 && rx_data < 8'h7F;
+    wire eol       = rx_data == 8'h0A || rx_data == 8'h0D;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            llen <= 0;
+            mlen <= 0;
+        end else if (conn && !conn_d) begin           // new connection: blank
+            llen <= 0;
+            mlen <= 0;
+        end else if (rx_valid) begin
+            if (eol) begin
+                if (llen != 0) begin
+                    msg  <= line;
+                    mlen <= llen;
+                    llen <= 0;
+                    pos  <= 0;
+                    scnt <= 0;
+                end
+            end else if (printable && llen != LINE_MAX) begin
+                line[8*llen +: 8] <= rx_data;
+                llen <= llen + 1'b1;
+            end
+        end
+        if (!(rx_valid && eol && llen != 0)) begin
+            // scroll: the message, then 4 blanks, round and round
+            if (scnt >= SCROLL_CLKS - 1) begin
+                scnt <= 0;
+                pos  <= (pos >= mlen + 3) ? 0 : pos + 1'b1;
+            end else begin
+                scnt <= scnt + 1'b1;
+            end
+        end
     end
+
+    // Character i of the scrolling text: the message, then 4 blanks
+    function [7:0] scroll_char(input [LW+1:0] i);
+        scroll_char = (i < mlen) ? msg[8*i +: 8] : 8'h20;
+    endfunction
+
+    // Display: the draft (right-aligned) while composing, else the last line
+    integer j;
+    reg [LW+1:0] k;
+    always @(posedge clk) begin
+        for (j = 0; j < 4; j = j + 1) begin
+            if (dlen != 0)
+                disp[8*j +: 8] <= (dlen > j) ? draft[dlen - 1 - j] : 8'h20;
+            else if (mlen <= 4)
+                disp[8*j +: 8] <= (mlen > j) ? msg[8*(mlen - 1 - j) +: 8] : 8'h20;
+            else begin
+                k = pos + (3 - j);                       // digit j: char pos + 3 - j
+                if (k >= mlen + 4) k = k - (mlen + 4);
+                disp[8*j +: 8] <= scroll_char(k);
+            end
+        end
+    end
+
+    // ---- Client: (re)connect while nothing is open ----
+    reg [31:0] rc_cnt = 0;
+    always @(posedge clk)
+        if (rst || !CLIENT || !tcp_idle) rc_cnt <= 0;
+        else if (rc_cnt != RECONNECT_CLKS) rc_cnt <= rc_cnt + 1'b1;
+    assign connect = CLIENT && tcp_idle && (rc_cnt == RECONNECT_CLKS);
 
     wire taken = tx_valid && tx_ready;
     wire free  = !tx_valid || taken;        // nothing on offer next cycle
@@ -73,8 +153,8 @@ module console_app #(
             mode     <= IDLE;
             dlen     <= 0;
             tx_valid <= 1'b0;
-        end else if (!conn_d) begin                 // just connected: greet
-            mode     <= GREETING;
+        end else if (!conn_d) begin                 // just connected: greet (port 23)
+            mode     <= client ? IDLE : GREETING;
             gi       <= 0;
             tx_valid <= 1'b0;
         end else begin

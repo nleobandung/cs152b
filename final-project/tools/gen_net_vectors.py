@@ -546,11 +546,18 @@ def console_vectors(v, f, rng):
         c.end = (c.end + len(msg)) & M32
         v.expect(c.fpga(ACK | PSH, msg)); c.nxt = c.end
 
-    pc_text(bytes(rng.randrange(0x20, 0x7F) for _ in range(1456)))   # bigger than our free buffer
-    pc_text(b"hi AB12\n")                               # display: AB12
-    v.send(c.pc(ACK | PSH, b"ZZZZ", seq=c.pc_nxt + 50))  # out of order: dropped, display unchanged
+    # Lines from the PC: shown once complete (only the first 32 characters kept)
+    big = bytes(rng.randrange(0x21, 0x7F) for _ in range(1456))
+    pc_text(big)                                        # bigger than our free buffer, no newline yet
+    v.display(b"    ")
+    pc_text(b"\n")                                      # line done: its start shows (scrolls on hardware)
+    v.display(big[:4])
+    pc_text(b"hi\n")                                    # short lines are right-aligned
+    v.display(b"  hi")
+    pc_text(b"AB12\n")
+    v.send(c.pc(ACK | PSH, b"ZZZZ\n", seq=c.pc_nxt + 50))  # out of order: dropped, display unchanged
     v.expect(c.fpga(ACK)); v.wait()
-    pc_text(b"\r\n\t")                                  # nothing printable: display unchanged
+    pc_text(b"\r\n\t")                                  # no text: display unchanged
     v.display(b"AB12")
     v.key(7); v.key(0xC)                                # typing: draft on the display, nothing sent
     v.display(b"  7C")
@@ -586,6 +593,89 @@ def console_vectors(v, f, rng):
     return c
 
 
+# ======================= client set (ip_tcp as a chat client) =======================
+SERVER_PORT = 5023
+CLIENT_PORT = 49152
+
+
+def client_vectors(rng):
+    """The board connects out to 10.0.0.1:5023; the testbench plays the server."""
+    v = Vectors()
+    f = Fpga()
+    v.final_tcp_state = 0
+
+    def client_syn(c, lport):
+        return f.seg(SERVER_PORT, c.iss, 0, SYN, SB_SIZE, sport=lport, syn_opts=True)
+
+    # Power-up: after the reconnect delay the board sends a SYN; nobody answers,
+    # so it is resent when the retransmission timer fires
+    c = Conn(v, f, SERVER_PORT, 0x0BAD0000, port=CLIENT_PORT)
+    c.iss = f.next_iss()
+    v.wait_rto(); v.expect(client_syn(c, CLIENT_PORT))
+    v.wait_rto(); v.expect(client_syn(c, CLIENT_PORT))
+    # Server answers: SYN-ACK -> ACK, connected
+    v.send(tcp_segment(PC_IP, FPGA_IP, SERVER_PORT, CLIENT_PORT, c.pc_nxt, c.iss + 1, SYN | ACK,
+                       options=SYN_OPTIONS))
+    c.pc_nxt = (c.pc_nxt + 1) & M32
+    c.rcv = c.pc_nxt
+    c.una = c.nxt = c.end = (c.iss + 1) & M32
+    v.expect(c.fpga(ACK)); v.wait()
+    v.display(b"    ")
+
+    def server_text(payload):
+        v.send(c.pc(ACK | PSH, payload))
+        c.pc_nxt = (c.pc_nxt + len(payload)) & M32
+        c.rcv = c.pc_nxt
+        v.expect(c.fpga(ACK)); v.wait()
+
+    def message(keys):
+        for k in keys:
+            v.key(k)
+        v.send_button()
+        msg = b"".join(b"%X" % k for k in keys) + b"\n"
+        c.end = (c.end + len(msg)) & M32
+        v.expect(c.fpga(ACK | PSH, msg)); c.nxt = c.end
+
+    server_text(b"hello\n")                             # no greeting from the board as a client
+    v.display(b"hell")
+    server_text(b"OK\n")
+    v.display(b"  OK")
+    message([1, 2])                                     # keypad -> server
+    c.pc_ack(); v.wait()
+    server_text(b"bob: he")                             # a line split over two segments
+    v.display(b"  OK")
+    server_text(b"llo\n")
+    v.display(b"bob:")
+    message([0xA])
+    c.pc_ack(); v.wait()
+
+    # Server closes: we ACK + FIN, it ACKs -> no connection
+    v.send(c.pc(FIN | ACK)); c.pc_nxt += 1; c.rcv = c.pc_nxt
+    v.expect(c.fpga(FIN | ACK)); c.nxt += 1; v.wait()
+    c.pc_ack(); v.wait()
+    v.key(5)                                            # not connected: ignored
+
+    # Reconnect from the next local port; a SYN-ACK for the wrong sequence
+    # number gets a RST, then the server refuses the connection
+    c2 = Conn(v, f, SERVER_PORT, 0, port=CLIENT_PORT + 1)
+    c2.iss = f.next_iss()
+    v.wait_rto(); v.expect(client_syn(c2, CLIENT_PORT + 1))
+    bad_ack = (c2.iss + 5) & M32
+    v.send(tcp_segment(PC_IP, FPGA_IP, SERVER_PORT, CLIENT_PORT + 1, 0x1000, bad_ack, SYN | ACK))
+    v.expect(f.seg(SERVER_PORT, bad_ack, 0, RST, 0, sport=CLIENT_PORT + 1)); v.wait()
+    v.send(tcp_segment(PC_IP, FPGA_IP, SERVER_PORT, CLIENT_PORT + 1, 0, c2.iss + 1, RST | ACK))
+    v.wait()
+    ping(v, 7)                                          # still answers pings
+    v.final_display = b"bob:"
+    return v
+
+
+def ping(v, seq):
+    req = ping_request(seq=seq)
+    v.reply(req, ping_reply(req))
+    v.wait()
+
+
 if __name__ == "__main__":
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "."
     os.makedirs(out_dir, exist_ok=True)
@@ -593,3 +683,4 @@ if __name__ == "__main__":
     echo_vectors(random.Random(152)).write(out_dir, "echo_")
     ping_vectors(random.Random(152)).write(out_dir, "ping_")
     tcp_vectors(random.Random(152)).write(out_dir, "tcp_")
+    client_vectors(random.Random(152)).write(out_dir, "client_")

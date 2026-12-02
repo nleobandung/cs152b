@@ -12,7 +12,9 @@ Used by `slip_tun_bridge.py --demo`. Each packet is one arrow:
 
 TCP sequence numbers are shown relative to each side's first SYN (like
 Wireshark), retransmissions and connection open/close/reset are called out,
-and packets dropped on purpose (--drop) end in ✕.
+and packets dropped on purpose (--drop) end in ✕. Connections either side
+opens are tracked; packets to or from a host other than the Mac (the cloud
+chat server, through --nat) are labelled with its address.
 
 Run this file directly to see a scripted example conversation, which is handy
 for rehearsing the demo without the board:
@@ -47,7 +49,7 @@ class Ladder:
         self.color = sys.stdout.isatty() if color is None else color
         cols = shutil.get_terminal_size((100, 24)).columns
         self.width = width or max(50, min(cols - 24, 84))
-        self.conns = {}         # Mac port -> connection info
+        self.conns = {}         # (far IP, far port, FPGA port) -> connection info
         self.pings = {}         # (ident, seq) -> send time
 
     def c(self, code, s):
@@ -99,7 +101,8 @@ class Ladder:
         if proto == 1 and len(body) >= 8:
             return self.icmp(to_fpga, body, when)
         if proto == 6 and len(body) >= 20:
-            return self.tcp(to_fpga, body)
+            far_ip = socket.inet_ntoa(pkt[12:16] if to_fpga else pkt[16:20])
+            return self.tcp(to_fpga, body, far_ip)
         name = {17: "UDP"}.get(proto, f"IP proto {proto}")
         return f"{name}  {len(pkt)} B", DIM, "", []
 
@@ -114,25 +117,26 @@ class Ladder:
             return f"REPLY #{seq}{rtt}", GREEN, "", []
         return f"ICMP type {typ}", DIM, "", []
 
-    def tcp(self, to_fpga, body):
+    def tcp(self, to_fpga, body, far_ip="10.0.0.1"):
         sport, dport, seq, ack, off, flags, win = struct.unpack("!HHIIBBH", body[:16])
         hlen = (off >> 4) * 4
         opts, data = body[20:hlen], body[hlen:]
-        mac_port = sport if to_fpga else dport
+        far_port = sport if to_fpga else dport
         fpga_port = dport if to_fpga else sport
-        me = "mac" if to_fpga else "fpga"
+        me, other = ("mac", "fpga") if to_fpga else ("fpga", "mac")    # "mac" = the far end
+        key = (far_ip, far_port, fpga_port)
         events = []
 
-        c = self.conns.get(mac_port)
-        if flags & SYN and to_fpga and not flags & ACK:
-            if not c or c.get("mac_isn") != seq:       # new connection (not a resent SYN)
-                c = self.conns[mac_port] = dict(state="syn", mac_isn=seq, mac_max=0, fpga_max=0)
+        c = self.conns.get(key)
+        if flags & SYN and not flags & ACK:
+            if not c or c.get(f"{me}_isn") != seq:      # new connection (not a resent SYN)
+                c = self.conns[key] = dict(state="syn", opener=me, mac_max=0, fpga_max=0)
+                c[f"{me}_isn"] = seq
         if c is None:                                   # joined mid-connection
-            c = self.conns[mac_port] = dict(state="?", mac_max=0, fpga_max=0)
-        if flags & SYN and not to_fpga and c.get("fpga_isn") != seq:
-            c["fpga_isn"], c["fpga_max"] = seq, 0
+            c = self.conns[key] = dict(state="?", opener=None, mac_max=0, fpga_max=0)
+        if flags & SYN and flags & ACK and c.get(f"{me}_isn") != seq:
+            c[f"{me}_isn"], c[f"{me}_max"] = seq, 0
         c.setdefault(f"{me}_isn", seq)
-        other = "fpga" if to_fpga else "mac"
 
         rseq = (seq - c[f"{me}_isn"]) & M32
         rack = (ack - c[f"{other}_isn"]) & M32 if f"{other}_isn" in c else ack
@@ -167,27 +171,35 @@ class Ladder:
             code = RED + BOLD
 
         # Connection events
+        who = "Mac" if to_fpga else "FPGA"
+        if far_ip != "10.0.0.1":
+            who = far_ip if to_fpga else "FPGA"
+        conn_name = f":{far_port} ⇄ :{fpga_port}" if far_ip == "10.0.0.1" else \
+                    f"FPGA :{fpga_port} ⇄ {far_ip}:{far_port}"
         if flags & RST:
-            if c["state"] == "syn" and not to_fpga:
-                events.append((f"connection refused: nothing listening on port {fpga_port}", RED))
+            if c["state"] in ("syn", "synack") and c.get("opener") != me:
+                port = fpga_port if c["opener"] == "mac" else far_port
+                events.append((f"connection refused: nothing listening on port {port}", RED))
             elif c["state"] not in ("closed", "reset"):
-                events.append((f"connection on :{mac_port} reset by "
-                               f"{'Mac' if to_fpga else 'FPGA'}", RED))
+                events.append((f"connection {conn_name} reset by {who}", RED))
             c["state"] = "reset"
-        elif flags & SYN and not to_fpga and flags & ACK:
+        elif flags & SYN and flags & ACK:
             c["state"] = "synack"
-        elif c["state"] == "synack" and to_fpga and flags & ACK and rack == 1:
+        elif c["state"] == "synack" and me == c.get("opener") and flags & ACK and rack == 1:
             c["state"] = "est"
-            events.append((f"connection :{mac_port} ⇄ :{fpga_port} established", YELLOW))
+            events.append((f"connection {conn_name} established", YELLOW))
         if flags & FIN and not retx:
             c[f"{me}_fin"] = True
             c[f"{me}_fin_end"] = rseq + span
-        if (c.get("mac_fin") and c.get("fpga_fin") and to_fpga and flags & ACK
-                and not flags & FIN and rack == c["fpga_fin_end"] and c["state"] != "closed"):
+        if (c.get("mac_fin") and c.get("fpga_fin") and flags & ACK and not flags & FIN
+                and c.get(f"{other}_fin") and rack == c[f"{other}_fin_end"] and c["state"] != "closed"):
             c["state"] = "closed"
-            events.append((f"connection :{mac_port} closed", MAGENTA))
+            events.append((f"connection {conn_name} closed", MAGENTA))
 
-        side = f":{mac_port}" if fpga_port == 7 else f":{mac_port} → :{fpga_port}"
+        if far_ip != "10.0.0.1":
+            side = f"{far_ip}:{far_port} ⇄ :{fpga_port}"
+        else:
+            side = f":{far_port}" if fpga_port == 7 else f":{far_port} → :{fpga_port}"
         return label, code, side, events
 
 
